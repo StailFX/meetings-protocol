@@ -11,18 +11,39 @@
     "typecheck": "tsc --noEmit",
     "test": "jest --runInBand",
     "build:prod": "vite build",
-    "build": "npm run build:prod"
+    "build": "npm run build:prod",
+    "test:e2e": "node tests/flow.e2e.cjs"
   },
   "dependencies": {
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },
   "devDependencies": {
-    "typescript": "5.9.3",
-    "vite": "7.3.8",
-    "jest": "29.7.0",
+    "@testing-library/react": "16.3.3",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",
-    "systemjs": "6.15.1"
+    "jest": "29.7.0",
+    "jest-environment-jsdom": "29.7.0",
+    "playwright-core": "1.66.0",
+    "systemjs": "6.15.1",
+    "ts-jest": "29.4.15",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "jest": {
+    "transform": {
+      "^.+\\.tsx?$": [
+        "ts-jest",
+        {
+          "tsconfig": {
+            "module": "CommonJS",
+            "moduleResolution": "Node",
+            "jsx": "react-jsx",
+            "resolveJsonModule": true,
+            "esModuleInterop": true
+          }
+        }
+      ]
+    }
   }
 }

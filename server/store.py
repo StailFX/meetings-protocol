@@ -1,0 +1,962 @@
+"""Transactional checkpoints and publication receipts for the local team session."""
+
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from . import imported_meetings as imports
+from .workflow import TransactionSaver, drive_review, review_state, setup_checkpoints
+
+
+class FlowError(Exception):
+    def __init__(self, status, message, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def uid():
+    return str(uuid4())
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+class Store:
+    execute = staticmethod(sqlite3.Connection.execute)
+    saver = TransactionSaver
+    list_order = "rowid"
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with closing(self.connect()) as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS receipts(owner TEXT, key TEXT, fingerprint TEXT NOT NULL,
+                    result TEXT, lease TEXT, expires REAL, PRIMARY KEY(owner,key));
+                CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    run_id TEXT, proposal_id TEXT, data TEXT NOT NULL, UNIQUE(run_id,proposal_id));
+                CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS agendas(id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS publications(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                    owner TEXT NOT NULL, snapshot TEXT NOT NULL);
+            """)
+            db.execute(imports.SCHEMA)
+            setup_checkpoints(db)
+
+    def connect(self):
+        return sqlite3.connect(
+            self.path, isolation_level=None, timeout=10, check_same_thread=False
+        )
+
+    @contextmanager
+    def transaction(self, owner):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def request_key(value):
+        return value
+
+    def receipt(self, db, owner, body, operation):
+        fingerprint = hashlib.sha256(encode([operation, body]).encode()).hexdigest()
+        row = self.execute(
+            db,
+            "SELECT fingerprint,result FROM receipts WHERE owner=? AND key=?",
+            (owner, self.request_key(body["requestId"])),
+        ).fetchone()
+        if row and row[0] != fingerprint:
+            raise FlowError(
+                409, "Идентификатор запроса уже использован для другого изменения."
+            )
+        return fingerprint, json.loads(row[1]) if row and row[1] else None
+
+    def start(self, owner, body, build):
+        key = self.request_key(body["requestId"])
+        lease = uid()
+        with self.transaction(owner) as db:
+            fingerprint, previous = self.receipt(db, owner, body, "start")
+            if previous:
+                return self.read_run(db, owner, previous["runId"])
+            now = time.time()
+            row = self.execute(
+                db, "SELECT expires FROM receipts WHERE owner=? AND key=?", (owner, key)
+            ).fetchone()
+            if row and row[0] > now:
+                raise FlowError(425, "Этот разбор уже выполняется.")
+            self.execute(
+                db,
+                "INSERT INTO receipts(owner,key,fingerprint,result,lease,expires) VALUES(?,?,?,NULL,?,?) "
+                "ON CONFLICT(owner,key) DO UPDATE SET lease=excluded.lease, expires=excluded.expires",
+                (owner, key, fingerprint, lease, now + 180),
+            )
+        try:
+            run = build()
+            with self.transaction(owner) as db:
+                updated = self.execute(
+                    db,
+                    "UPDATE receipts SET result=?,lease=NULL,expires=NULL "
+                    "WHERE owner=? AND key=? AND lease=?",
+                    (encode({"runId": run["runId"]}), owner, key, lease),
+                )
+                if not updated.rowcount:
+                    raise FlowError(409, "Разбор продолжен другим запросом.")
+                drive_review(self.saver(db), run)
+                self.execute(
+                    db,
+                    "INSERT INTO runs VALUES(?,?,?)",
+                    (run["runId"], owner, encode(run)),
+                )
+            return run
+        except Exception:
+            with self.transaction(owner) as db:
+                self.execute(
+                    db,
+                    "DELETE FROM receipts WHERE owner=? AND key=? AND lease=?",
+                    (owner, key, lease),
+                )
+            raise
+
+    def read_run(self, db, owner, run_id):
+        row = self.execute(
+            db, "SELECT data FROM runs WHERE owner=? AND id=?", (owner, run_id)
+        ).fetchone()
+        if not row:
+            raise FlowError(404, "Протокол не найден.")
+        return json.loads(row[0])
+
+    def get(self, owner, run_id):
+        with closing(self.connect()) as db:
+            return self.read_run(db, owner, run_id)
+
+    def change(self, owner, run_id, body, publish=False):
+        with self.transaction(owner) as db:
+            run = self.read_run(db, owner, run_id)
+            operation = ("publish:" if publish else "answer:") + run_id
+            fingerprint, previous = self.receipt(db, owner, body, operation)
+            if previous is not None:
+                return previous
+            if run["revision"] != body["expectedRevision"]:
+                raise FlowError(409, "Черновик изменился. Откройте актуальную версию.")
+            if run["phase"] == "published":
+                raise FlowError(409, "Все поручения уже опубликованы.")
+
+            saver = self.saver(db)
+
+            def apply_command(command):
+                payload = command["body"]
+                if command["publish"]:
+                    # LangGraph may checkpoint on its executor thread while
+                    # this node runs. A saver pipeline needs exclusive access
+                    # to our shared transaction for its entire batch.
+                    with saver.lock:
+                        self.publish(db, owner, run, payload["proposalIds"])
+                else:
+                    self.edit(run, payload)
+                run["revision"] += 1
+                run["stepVersion"] = run["revision"]
+                run["phase"] = phase(run["actions"])
+                return review_state(run)
+
+            drive_review(saver, run, {"publish": publish, "body": body}, apply_command)
+            result = run
+            if publish:
+                ids = {action["id"]: action["taskId"] for action in run["actions"]}
+                result = {"taskIds": [ids[i] for i in body["proposalIds"]], "run": run}
+            self.execute(db, "UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(result)),
+            )
+            return result
+
+    @staticmethod
+    def edit(run, body):
+        action = next((a for a in run["actions"] if a["id"] == body["actionId"]), None)
+        if not action:
+            raise FlowError(404, "Поручение не найдено.")
+        if action["taskId"]:
+            raise FlowError(409, "Поручение уже опубликовано.")
+        if body["assignee"] is not None and body["assignee"] not in run["participants"]:
+            raise FlowError(422, "Выберите исполнителя из участников встречи.")
+        for field in ("title", "assignee", "dueDate"):
+            if body[field] != action[field]:
+                action["origins"][field] = "manual"
+                action[field] = body[field]
+
+    def publish(self, db, owner, run, ids):
+        actions = {a["id"]: a for a in run["actions"]}
+        if any(i not in actions for i in ids):
+            raise FlowError(422, "Неизвестное поручение.")
+        selected = [actions[i] for i in ids]
+        if any(
+            not all(a[f] for f in ("title", "assignee", "dueDate")) for a in selected
+        ):
+            raise FlowError(
+                422, "У выбранного поручения не заполнены обязательные поля."
+            )
+        if any(a["taskId"] for a in selected):
+            raise FlowError(409, "Часть выбранных поручений уже опубликована.")
+        for a in selected:
+            a["taskId"] = uid()
+            meeting_title = run.get("meetingTitle") or f"Встреча {run['meetingDate']}"
+            task = {
+                **{k: run[k] for k in ("meetingId", "sourceRevisionId", "runId")},
+                **{
+                    k: a[k]
+                    for k in (
+                        "title",
+                        "assignee",
+                        "dueDate",
+                        "segmentId",
+                        "quote",
+                        "origins",
+                    )
+                },
+                "id": a["taskId"],
+                "proposalId": a["id"],
+                "meetingTitle": meeting_title,
+                "proposedBy": "Редактор протокола",
+                "assignmentState": "pending",
+                "status": "todo",
+                "revision": 1,
+                "source": {"meetingId": run["meetingId"], "segmentId": a["segmentId"]},
+            }
+            self.execute(
+                db,
+                "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
+                (task["id"], owner, run["runId"], a["id"], encode(task)),
+            )
+        for q in run["openQuestions"]:
+            question = _normalize_question(q, run)
+            self.execute(
+                db,
+                "INSERT INTO questions(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                (question["id"], owner, encode(question)),
+            )
+        snapshot = {
+            **run,
+            "revision": run["revision"] + 1,
+            "stepVersion": run["revision"] + 1,
+            "phase": phase(run["actions"]),
+            "publishedProposalIds": ids,
+        }
+        self.execute(
+            db,
+            "INSERT INTO publications VALUES(?,?,?,?)",
+            (uid(), run["runId"], owner, encode(snapshot)),
+        )
+        return [a["taskId"] for a in selected]
+
+    def list_items(self, owner, table):
+        sql = {
+            "tasks": f"SELECT data FROM tasks WHERE owner=? ORDER BY {self.list_order}",
+            "questions": f"SELECT data FROM questions WHERE owner=? ORDER BY {self.list_order}",
+            "agendas": f"SELECT data FROM agendas WHERE owner=? ORDER BY {self.list_order}",
+        }[table]
+        with closing(self.connect()) as db:
+            rows = [json.loads(row[0]) for row in self.execute(db, sql, (owner,))]
+        if table == "tasks":
+            return [_normalize_task(t) for t in rows]
+        if table == "questions":
+            return [_normalize_question(q) for q in rows]
+        return sorted(rows, key=lambda a: a.get("date", ""), reverse=True)
+
+    def list_runs(self, owner):
+        with closing(self.connect()) as db:
+            rows = [
+                json.loads(row[0])
+                for row in self.execute(
+                    db, "SELECT data FROM runs WHERE owner=?", (owner,)
+                )
+            ]
+        return sorted(
+            rows,
+            key=lambda r: (r.get("meetingDate", ""), r.get("runId", "")),
+            reverse=True,
+        )
+
+    def get_source(self, owner, meeting_id, segment_id=None):
+        with closing(self.connect()) as db:
+            runs = [
+                json.loads(row[0])
+                for row in self.execute(
+                    db, "SELECT data FROM runs WHERE owner=?", (owner,)
+                )
+            ]
+            revision_id = segment_id.partition(":")[0] if segment_id and ":" in segment_id else None
+            saved = imports.find_revision(self, db, owner, meeting_id, revision_id)
+            if saved:
+                same_revision = next((r for r in runs if r["meetingId"] == meeting_id
+                                      and r.get("sourceRevisionId") == saved["sourceRevisionId"]), {})
+                run = dict(saved, meetingId=meeting_id, meetingTitle=saved["title"],
+                           runId=same_revision.get("runId"), mode=same_revision.get("mode"),
+                           segments=imports.source_segments(saved))
+            else:
+                run = next((r for r in runs if r.get("meetingId") == meeting_id or
+                            r.get("runId") == meeting_id), None)
+            if not run:
+                raise FlowError(404, "Встреча не найдена.")
+            segments = run.get("segments", [])
+            if segment_id is not None and not any(
+                s.get("id") == segment_id for s in segments
+            ):
+                raise FlowError(404, "Реплика не найдена в этой встрече.")
+            mid = run["meetingId"]
+            tasks = [
+                _normalize_task(json.loads(row[0]))
+                for row in self.execute(
+                    db,
+                    f"SELECT data FROM tasks WHERE owner=? ORDER BY {self.list_order}",
+                    (owner,),
+                )
+            ]
+            questions = [
+                _normalize_question(json.loads(row[0]))
+                for row in self.execute(
+                    db,
+                    f"SELECT data FROM questions WHERE owner=? ORDER BY {self.list_order}",
+                    (owner,),
+                )
+            ]
+        linked_tasks = [
+            t
+            for t in tasks
+            if t.get("meetingId") == mid
+            and (segment_id is None or t.get("segmentId") == segment_id)
+        ]
+        linked_questions = [
+            q
+            for q in questions
+            if q.get("meetingId") == mid
+            and (segment_id is None or q.get("segmentId") == segment_id)
+        ]
+        return {
+            "meeting": {
+                "id": mid,
+                "runId": run["runId"],
+                "title": run.get("meetingTitle") or f"Встреча {run['meetingDate']}",
+                "meetingDate": run["meetingDate"],
+                "timeZone": run["timeZone"],
+                "sourceRevisionId": run.get("sourceRevisionId"),
+                "participants": run.get("participants", []),
+                "mode": run.get("mode", "manual"),
+            },
+            "segmentId": segment_id,
+            "segments": segments,
+            "linkedTasks": linked_tasks,
+            "linkedQuestions": linked_questions,
+        }
+
+    def get_task(self, owner, task_id):
+        with closing(self.connect()) as db:
+            row = self.execute(
+                db, "SELECT data FROM tasks WHERE owner=? AND id=?", (owner, task_id)
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Поручение не найдено.")
+            return _normalize_task(json.loads(row[0]))
+
+    def update_task(self, owner, task_id, body):
+        with self.transaction(owner) as db:
+            operation = "task:" + task_id
+            fingerprint, previous = self.receipt(db, owner, body, operation)
+            if previous is not None:
+                return previous
+            row = self.execute(
+                db, "SELECT data FROM tasks WHERE owner=? AND id=?", (owner, task_id)
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Поручение не найдено.")
+            task = _normalize_task(json.loads(row[0]))
+            if task["revision"] != body["expectedRevision"]:
+                raise FlowError(
+                    409,
+                    "Поручение уже изменилось. Проверьте его состояние и повторите действие.",
+                )
+            actor = body.get("actor")
+            if not actor or task.get("assignee") != actor:
+                raise FlowError(
+                    403, "Только назначенный исполнитель может изменить поручение."
+                )
+            patch = body["patch"]
+            next_state = patch.get("assignmentState")
+            next_status = patch.get("status")
+            if next_state is not None:
+                if task.get("assignmentState") != "pending":
+                    raise FlowError(409, "Поручение больше не ожидает ответа.")
+                task["assignmentState"] = next_state
+            elif next_status is not None:
+                allowed_next = {"todo": "in_progress", "in_progress": "done"}
+                if (
+                    task.get("assignmentState") in ("pending", "rejected")
+                    or allowed_next.get(task.get("status")) != next_status
+                ):
+                    raise FlowError(
+                        409, "Этот переход недоступен для текущего статуса поручения."
+                    )
+                task["status"] = next_status
+            else:
+                raise FlowError(422, "Укажите изменение состояния или статуса.")
+            task["revision"] += 1
+            self.execute(
+                db,
+                "UPDATE tasks SET data=? WHERE owner=? AND id=?",
+                (encode(task), owner, task_id),
+            )
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(task)),
+            )
+            return task
+
+    def update_question(self, owner, question_id, body):
+        with self.transaction(owner) as db:
+            operation = "question:" + question_id
+            fingerprint, previous = self.receipt(db, owner, body, operation)
+            if previous is not None:
+                return previous
+            row = self.execute(
+                db,
+                "SELECT data FROM questions WHERE owner=? AND id=?",
+                (owner, question_id),
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Вопрос не найден.")
+            question = _normalize_question(json.loads(row[0]))
+            if question["revision"] != body["expectedRevision"]:
+                raise FlowError(
+                    409, "Вопрос уже изменился. Обновите страницу и повторите действие."
+                )
+            question["status"] = body["status"]
+            question["revision"] += 1
+            self.execute(
+                db,
+                "UPDATE questions SET data=? WHERE owner=? AND id=?",
+                (encode(question), owner, question_id),
+            )
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (
+                    owner,
+                    self.request_key(body["requestId"]),
+                    fingerprint,
+                    encode(question),
+                ),
+            )
+            return question
+
+    def get_agenda(self, owner, agenda_id):
+        with closing(self.connect()) as db:
+            row = self.execute(
+                db,
+                "SELECT data FROM agendas WHERE owner=? AND id=?",
+                (owner, agenda_id),
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Повестка не найдена.")
+            return json.loads(row[0])
+
+    def save_agenda(self, owner, body):
+        agenda_id = body["id"]
+        with self.transaction(owner) as db:
+            operation = "agenda:" + agenda_id
+            fingerprint, previous = self.receipt(db, owner, body, operation)
+            if previous is not None:
+                return previous
+            row = self.execute(
+                db,
+                "SELECT data FROM agendas WHERE owner=? AND id=?",
+                (owner, agenda_id),
+            ).fetchone()
+            stored = json.loads(row[0]) if row else None
+            current_rev = stored.get("revision", 0) if stored else 0
+            if current_rev != body["expectedRevision"]:
+                raise FlowError(
+                    409,
+                    "В другой вкладке уже сохранена более новая версия. Твои правки остаются на экране.",
+                )
+            saved = {
+                "id": agenda_id,
+                "teamId": body.get("teamId") or "demo",
+                "title": body["title"],
+                "date": body["date"],
+                "budgetMinutes": body["budgetMinutes"],
+                "items": body["items"],
+                "revision": current_rev + 1,
+            }
+            if stored:
+                self.execute(
+                    db,
+                    "UPDATE agendas SET data=? WHERE owner=? AND id=?",
+                    (encode(saved), owner, agenda_id),
+                )
+            else:
+                self.execute(
+                    db,
+                    "INSERT INTO agendas(id,owner,data) VALUES(?,?,?)",
+                    (agenda_id, owner, encode(saved)),
+                )
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (
+                    owner,
+                    self.request_key(body["requestId"]),
+                    fingerprint,
+                    encode(saved),
+                ),
+            )
+            return saved
+
+    def seed_demo(self, owner):
+        """Idempotently load canonical TZ meetings, tasks, questions, and sample agenda."""
+        demo_runs = [
+            {
+                "runId": "demo-run-m1",
+                "meetingId": "m1",
+                "meetingTitle": "Планёрка по смете",
+                "sourceRevisionId": "r1",
+                "meetingDate": "2026-12-09",
+                "timeZone": "Europe/Moscow",
+                "participants": ["Анна", "Олег"],
+                "segments": [
+                    {
+                        "id": "t1-s",
+                        "text": "Анна: Я отправлю клиенту обновлённую смету к пятнице.",
+                        "speaker": "Анна",
+                    },
+                    {
+                        "id": "m1-s2",
+                        "text": "Олег: Ещё нужно подготовить макет приглашения, исполнителя и срок уточним позже.",
+                        "speaker": "Олег",
+                    },
+                    {
+                        "id": "q1-s",
+                        "text": "Олег: Клиент ещё не подтвердил, какой язык нужен для второй версии?",
+                        "speaker": "Олег",
+                    },
+                ],
+                "actions": [
+                    {
+                        "id": "demo-a1",
+                        "title": "Отправить смету",
+                        "assignee": "Анна",
+                        "dueDate": "2026-12-11",
+                        "segmentId": "t1-s",
+                        "quote": "Я отправлю клиенту обновлённую смету к пятнице.",
+                        "taskId": "t1",
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                    {
+                        "id": "demo-a2",
+                        "title": "Подготовить макет приглашения",
+                        "assignee": None,
+                        "dueDate": None,
+                        "segmentId": "m1-s2",
+                        "quote": "нужно подготовить макет приглашения",
+                        "taskId": None,
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                ],
+                "decisions": [
+                    {
+                        "text": "Утвердили базовый состав сметы",
+                        "segmentId": "t1-s",
+                        "quote": "Я отправлю клиенту обновлённую смету к пятнице.",
+                    }
+                ],
+                "openQuestions": [
+                    {
+                        "id": "q1",
+                        "text": "Какой язык нужен для второй версии?",
+                        "status": "open",
+                        "meetingId": "m1",
+                        "meetingTitle": "Планёрка по смете",
+                        "runId": "demo-run-m1",
+                        "sourceRevisionId": "r1",
+                        "segmentId": "q1-s",
+                        "quote": "какой язык нужен для второй версии?",
+                        "revision": 1,
+                        "source": {"meetingId": "m1", "segmentId": "q1-s"},
+                    }
+                ],
+                "revision": 2,
+                "stepVersion": 2,
+                "phase": "awaiting_clarification",
+                "mode": "manual",
+            },
+            {
+                "runId": "demo-run-m2",
+                "meetingId": "m2",
+                "meetingTitle": "Согласование договора",
+                "sourceRevisionId": "r1",
+                "meetingDate": "2026-12-08",
+                "timeZone": "Europe/Moscow",
+                "participants": ["Анна", "Олег"],
+                "segments": [
+                    {
+                        "id": "t2-s",
+                        "text": "Олег: Я проверю договор до 10 декабря и передам правки юристам.",
+                        "speaker": "Олег",
+                    },
+                    {
+                        "id": "t5-s",
+                        "text": "Олег: Приложение отправлю сегодня же.",
+                        "speaker": "Олег",
+                    },
+                ],
+                "actions": [
+                    {
+                        "id": "demo-a3",
+                        "title": "Проверить договор",
+                        "assignee": "Олег",
+                        "dueDate": "2026-12-10",
+                        "segmentId": "t2-s",
+                        "quote": "Я проверю договор до 10 декабря",
+                        "taskId": "t2",
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                    {
+                        "id": "demo-a4",
+                        "title": "Отправить приложение",
+                        "assignee": "Олег",
+                        "dueDate": "2026-12-09",
+                        "segmentId": "t5-s",
+                        "quote": "Приложение отправлю сегодня же.",
+                        "taskId": "t5",
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                ],
+                "decisions": [],
+                "openQuestions": [],
+                "revision": 2,
+                "stepVersion": 2,
+                "phase": "published",
+                "mode": "manual",
+            },
+            {
+                "runId": "demo-run-m3",
+                "meetingId": "m3",
+                "meetingTitle": "Подготовка запуска",
+                "sourceRevisionId": "r1",
+                "meetingDate": "2026-12-10",
+                "timeZone": "Europe/Moscow",
+                "participants": ["Анна", "Олег"],
+                "segments": [
+                    {
+                        "id": "t3-s",
+                        "text": "Анна: Согласую запуск с партнёрами к 17 декабря.",
+                        "speaker": "Анна",
+                    },
+                    {
+                        "id": "t4-s",
+                        "text": "Олег: Обновлю план работ к 18 декабря.",
+                        "speaker": "Олег",
+                    },
+                    {
+                        "id": "q2-s",
+                        "text": "Анна: Утверждён ли логотип для главной страницы?",
+                        "speaker": "Анна",
+                    },
+                ],
+                "actions": [
+                    {
+                        "id": "demo-a5",
+                        "title": "Согласовать запуск",
+                        "assignee": "Анна",
+                        "dueDate": "2026-12-17",
+                        "segmentId": "t3-s",
+                        "quote": "Согласую запуск с партнёрами к 17 декабря.",
+                        "taskId": "t3",
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                    {
+                        "id": "demo-a6",
+                        "title": "Обновить план",
+                        "assignee": "Олег",
+                        "dueDate": "2026-12-18",
+                        "segmentId": "t4-s",
+                        "quote": "Обновлю план работ к 18 декабря.",
+                        "taskId": "t4",
+                        "origins": {
+                            "title": "source",
+                            "assignee": "source",
+                            "dueDate": "source",
+                        },
+                    },
+                ],
+                "decisions": [],
+                "openQuestions": [
+                    {
+                        "id": "q2",
+                        "text": "Утверждён ли логотип?",
+                        "status": "closed",
+                        "meetingId": "m3",
+                        "meetingTitle": "Подготовка запуска",
+                        "runId": "demo-run-m3",
+                        "sourceRevisionId": "r1",
+                        "segmentId": "q2-s",
+                        "quote": "Утверждён ли логотип для главной страницы?",
+                        "revision": 1,
+                        "source": {"meetingId": "m3", "segmentId": "q2-s"},
+                    }
+                ],
+                "revision": 2,
+                "stepVersion": 2,
+                "phase": "published",
+                "mode": "manual",
+            },
+        ]
+        demo_tasks = [
+            {
+                "id": "t1",
+                "meetingId": "m1",
+                "meetingTitle": "Планёрка по смете",
+                "runId": "demo-run-m1",
+                "sourceRevisionId": "r1",
+                "proposalId": "demo-a1",
+                "title": "Отправить смету",
+                "assignee": "Анна",
+                "proposedBy": "Редактор протокола",
+                "dueDate": "2026-12-11",
+                "segmentId": "t1-s",
+                "quote": "Я отправлю клиенту обновлённую смету к пятнице.",
+                "status": "todo",
+                "assignmentState": "pending",
+                "revision": 1,
+                "source": {"meetingId": "m1", "segmentId": "t1-s"},
+            },
+            {
+                "id": "t2",
+                "meetingId": "m2",
+                "meetingTitle": "Согласование договора",
+                "runId": "demo-run-m2",
+                "sourceRevisionId": "r1",
+                "proposalId": "demo-a3",
+                "title": "Проверить договор",
+                "assignee": "Олег",
+                "proposedBy": "Редактор протокола",
+                "dueDate": "2026-12-10",
+                "segmentId": "t2-s",
+                "quote": "Я проверю договор до 10 декабря",
+                "status": "in_progress",
+                "assignmentState": "accepted",
+                "revision": 1,
+                "source": {"meetingId": "m2", "segmentId": "t2-s"},
+            },
+            {
+                "id": "t3",
+                "meetingId": "m3",
+                "meetingTitle": "Подготовка запуска",
+                "runId": "demo-run-m3",
+                "sourceRevisionId": "r1",
+                "proposalId": "demo-a5",
+                "title": "Согласовать запуск",
+                "assignee": "Анна",
+                "proposedBy": "Редактор протокола",
+                "dueDate": "2026-12-17",
+                "segmentId": "t3-s",
+                "quote": "Согласую запуск с партнёрами к 17 декабря.",
+                "status": "todo",
+                "assignmentState": "accepted",
+                "revision": 1,
+                "source": {"meetingId": "m3", "segmentId": "t3-s"},
+            },
+            {
+                "id": "t4",
+                "meetingId": "m3",
+                "meetingTitle": "Подготовка запуска",
+                "runId": "demo-run-m3",
+                "sourceRevisionId": "r1",
+                "proposalId": "demo-a6",
+                "title": "Обновить план",
+                "assignee": "Олег",
+                "proposedBy": "Редактор протокола",
+                "dueDate": "2026-12-18",
+                "segmentId": "t4-s",
+                "quote": "Обновлю план работ к 18 декабря.",
+                "status": "todo",
+                "assignmentState": "accepted",
+                "revision": 1,
+                "source": {"meetingId": "m3", "segmentId": "t4-s"},
+            },
+            {
+                "id": "t5",
+                "meetingId": "m2",
+                "meetingTitle": "Согласование договора",
+                "runId": "demo-run-m2",
+                "sourceRevisionId": "r1",
+                "proposalId": "demo-a4",
+                "title": "Отправить приложение",
+                "assignee": "Олег",
+                "proposedBy": "Редактор протокола",
+                "dueDate": "2026-12-09",
+                "segmentId": "t5-s",
+                "quote": "Приложение отправлю сегодня же.",
+                "status": "done",
+                "assignmentState": "accepted",
+                "revision": 1,
+                "source": {"meetingId": "m2", "segmentId": "t5-s"},
+            },
+        ]
+        demo_questions = [
+            demo_runs[0]["openQuestions"][0],
+            demo_runs[2]["openQuestions"][0],
+        ]
+        demo_agenda = {
+            "id": "demo-agenda",
+            "teamId": "demo",
+            "revision": 1,
+            "title": "Планёрка с клиентом",
+            "date": "2026-12-14",
+            "budgetMinutes": "20",
+            "items": [
+                {
+                    "id": "i1",
+                    "title": "Согласовать язык второй версии",
+                    "lead": "Анна",
+                    "minutes": "8",
+                    "ref": {"kind": "question", "id": "q1", "meetingId": "m1"},
+                },
+                {
+                    "id": "i2",
+                    "title": "Решить, кто проверит договор",
+                    "lead": "Олег",
+                    "minutes": "7",
+                    "ref": {"kind": "task", "id": "t2", "meetingId": "m2"},
+                },
+                {
+                    "id": "i3",
+                    "title": "Назначить дату следующего показа",
+                    "lead": "",
+                    "minutes": "5",
+                    "ref": None,
+                },
+            ],
+        }
+        with self.transaction(owner) as db:
+            conflict = self.execute(
+                db,
+                "SELECT owner FROM runs WHERE id=?",
+                ("demo-run-m1",),
+            ).fetchone()
+            pfx = f"{owner[:8]}-" if conflict and conflict[0] != owner else ""
+            if pfx:
+                for r in demo_runs:
+                    r["runId"] = pfx + r["runId"]
+                    r["meetingId"] = pfx + r["meetingId"]
+                    for a in r["actions"]:
+                        a["id"] = pfx + a["id"]
+                        if a["taskId"]:
+                            a["taskId"] = pfx + a["taskId"]
+                    for q in r["openQuestions"]:
+                        q["id"] = pfx + q["id"]
+                        q["meetingId"] = pfx + q["meetingId"]
+                        q["runId"] = pfx + q["runId"]
+                        q["source"]["meetingId"] = pfx + q["source"]["meetingId"]
+                for t in demo_tasks:
+                    t["id"] = pfx + t["id"]
+                    t["meetingId"] = pfx + t["meetingId"]
+                    t["runId"] = pfx + t["runId"]
+                    t["proposalId"] = pfx + t["proposalId"]
+                    t["source"]["meetingId"] = pfx + t["source"]["meetingId"]
+                demo_agenda["id"] = pfx + demo_agenda["id"]
+                for it in demo_agenda["items"]:
+                    if it["ref"]:
+                        it["ref"]["id"] = pfx + it["ref"]["id"]
+                        it["ref"]["meetingId"] = pfx + it["ref"]["meetingId"]
+            for r in demo_runs:
+                self.execute(
+                    db,
+                    "INSERT INTO runs(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                    (r["runId"], owner, encode(r)),
+                )
+            for t in demo_tasks:
+                self.execute(
+                    db,
+                    "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+                    (t["id"], owner, t["runId"], t["proposalId"], encode(t)),
+                )
+            for q in demo_questions:
+                self.execute(
+                    db,
+                    "INSERT INTO questions(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                    (q["id"], owner, encode(q)),
+                )
+            self.execute(
+                db,
+                "INSERT INTO agendas(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                (demo_agenda["id"], owner, encode(demo_agenda)),
+            )
+        return {"ok": True}
+
+
+def _normalize_task(task):
+    normalized = dict(task)
+    normalized.setdefault("revision", 1)
+    normalized.setdefault("proposedBy", "Редактор протокола")
+    if not normalized.get("meetingTitle"):
+        normalized["meetingTitle"] = f"Встреча {normalized.get('meetingId', '')[:8]}"
+    if not normalized.get("source") and normalized.get("meetingId") and normalized.get("segmentId"):
+        normalized["source"] = {
+            "meetingId": normalized["meetingId"],
+            "segmentId": normalized["segmentId"],
+        }
+    return normalized
+
+
+def _normalize_question(question, run=None):
+    normalized = dict(question)
+    normalized.setdefault("revision", 1)
+    normalized.setdefault("status", "open")
+    if run and not normalized.get("meetingTitle"):
+        normalized["meetingTitle"] = run.get("meetingTitle") or f"Встреча {run['meetingDate']}"
+    if not normalized.get("source") and normalized.get("meetingId") and normalized.get("segmentId"):
+        normalized["source"] = {
+            "meetingId": normalized["meetingId"],
+            "segmentId": normalized["segmentId"],
+        }
+    return normalized
+
+
+def phase(actions):
+    drafts = [a for a in actions if not a["taskId"]]
+    if actions and not drafts:
+        return "published"
+    if any(not all(a[k] for k in ("title", "assignee", "dueDate")) for a in drafts):
+        return "awaiting_clarification"
+    return "review"

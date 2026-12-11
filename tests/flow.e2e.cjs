@@ -1,0 +1,70 @@
+// Starts a fresh browser session against the running editor, API and board.
+const { chromium } = require('playwright-core')
+const assert = require('node:assert/strict')
+
+async function test() {
+  const live = process.env.F2_LIVE === '1'
+  const browser = await chromium.launch({ channel: 'chrome' })
+  try {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    page.setDefaultTimeout(15000)
+    await page.goto(process.env.F2_EDITOR_URL || 'http://127.0.0.1:5174/')
+    await page.getByLabel('Расшифровка').fill(
+      'Анна: Я пришлю смету по выставке 15 декабря 2026 года.\nНужно подготовить макет приглашения. Исполнителя и срок определим позже.'
+    )
+    await page.getByLabel('Участники').fill('Анна, Олег')
+    await page.getByLabel('Дата встречи').fill('2026-12-11')
+    await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
+    await page.getByLabel('Способ разбора').selectOption(live ? 'live' : 'manual')
+    const created = page.waitForResponse(r => r.url().endsWith('/api/runs') && r.request().method()==='POST', { timeout: 100000 })
+    await page.getByRole('button', { name:'Создать черновик' }).click()
+    const response = await created
+    assert.equal(response.status(),200, await response.text())
+    const run = await response.json()
+    assert.equal(run.actions.length,2)
+    if (live) {
+      const first=run.actions.find(a=>a.segmentId==='s1')
+      assert.equal(first.assignee,'Анна')
+      assert.equal(first.dueDate,'2026-12-15')
+    }
+    const candidate=run.actions.find(a=>a.segmentId==='s2')
+    assert.equal(candidate.assignee,null)
+    assert.equal(candidate.dueDate,null)
+    await page.waitForURL(u=>u.searchParams.get('runId')===run.runId)
+    await page.reload()
+    const card=page.getByRole('article',{name:candidate.title,exact:true})
+    await card.getByLabel('Исполнитель',{exact:true}).selectOption('Олег')
+    await card.getByRole('button',{name:'Сохранить правки'}).click()
+    await page.getByText('Правки сохранены.').waitFor()
+    await page.reload()
+    assert.equal(await card.getByLabel('Исполнитель',{exact:true}).inputValue(),'Олег')
+    await card.getByLabel('Срок',{exact:true}).fill('2026-12-18')
+    await card.getByRole('button',{name:'Сохранить правки'}).click()
+    await page.getByText('Правки сохранены.').waitFor()
+    await card.getByRole('checkbox').check()
+    const published=page.waitForResponse(r=>r.url().endsWith('/publish'))
+    await page.getByRole('button',{name:'Опубликовать выбранные'}).click()
+    const receipt=await published
+    assert.equal(receipt.status(),200,await receipt.text())
+    const data=await receipt.json()
+    assert.equal(data.taskIds.length,1)
+    assert.equal(data.run.actions.filter(a=>!a.taskId).length,1)
+    const secondTab=await context.newPage()
+    await secondTab.goto(page.url())
+    const replay=await secondTab.request.post(receipt.url(),{ data:receipt.request().postDataJSON() })
+    assert.deepEqual(await replay.json(),data)
+    await page.getByRole('link',{name:'Открыть доску'}).click()
+    const boardCard=page.getByRole('article')
+    await boardCard.waitFor()
+    assert.equal(await boardCard.count(),1)
+    assert.equal(await boardCard.getByRole('heading').textContent(),candidate.title)
+    assert.equal(await boardCard.locator('blockquote').textContent(),candidate.quote)
+    await page.reload()
+    await page.getByRole('link',{name:'Открыть реплику'}).click()
+    await page.waitForURL(u=>u.searchParams.get('runId')===run.runId && u.searchParams.get('segmentId')===candidate.segmentId)
+    await card.locator('blockquote').waitFor({state:'visible'})
+    console.log(JSON.stringify({mode:run.mode,runId:run.runId,taskId:data.taskIds[0],source:candidate.segmentId,boardCards:1,remainingDrafts:1}))
+  } finally { await browser.close() }
+}
+test().catch(error=>{ console.error(error);process.exitCode=1 })
