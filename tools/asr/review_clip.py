@@ -19,11 +19,13 @@ def read_clip(path, start, end):
         if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, RATE):
             raise ValueError("Expected a mono 16 kHz PCM16 WAV file")
         duration = stream.getnframes() / RATE
-        if not (0 <= start < end <= duration and end - start <= MAX_SECONDS):
+        if not (0 <= start < end <= duration):
             raise ValueError(f"Select up to {MAX_SECONDS} seconds inside the recording ({duration:.5f}s)")
         first, last = round(start * RATE), round(end * RATE)
         if first >= last:
             raise ValueError("The interval contains no audio samples")
+        if last - first > MAX_SECONDS * RATE:
+            raise ValueError(f"Select up to {MAX_SECONDS} seconds of audio")
         stream.setpos(first)
         data = stream.readframes(last - first)
         if len(data) != 2 * (last - first):
@@ -75,6 +77,9 @@ def main():
     paths = [path.resolve(strict=True) for path in (args.baseline_model, args.review_model)]
     if paths[0] == paths[1] or not all(path.is_dir() for path in paths):
         raise ValueError("Provide two distinct local model directories")
+    for path in paths:
+        if not (path / "tokenizer.json").is_file():
+            raise ValueError(f"Missing local tokenizer.json in {path}")
     from faster_whisper import WhisperModel
 
     readings = {}
