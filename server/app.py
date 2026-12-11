@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import imported_meetings as imports
 from .store import FlowError, Store, phase, uid
 
 
@@ -34,6 +35,8 @@ class Command(BaseModel):
 
 
 class Start(Command):
+    meetingId: Name | None = None
+    sourceRevisionId: Name | None = None
     transcript: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60000)
     ]
@@ -175,21 +178,31 @@ def owner(request: Request):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def build_run(body):
+def build_run(body, imported=None):
+    if imported is not None:
+        body = dict(body, **{k: imported[k] for k in ("participants", "timeZone", "meetingDate")},
+                    meetingTitle=imported["title"], transcript="\n".join(s["rawText"] for s in imported["transcript"]["segments"]))
+        if not body["participants"] or len(body["transcript"]) > 60000:
+            raise FlowError(422, "Для протокола нужны участники и не более 60 000 символов.")
     lines = [line.strip() for line in body["transcript"].splitlines() if line.strip()]
     if not lines or len(lines) > 500 or any(len(line) > 3000 for line in lines):
         raise FlowError(422, "Укажите от 1 до 500 реплик, до 3000 символов в каждой.")
     people = list(dict.fromkeys(body["participants"]))
-    segments = []
-    for index, line in enumerate(lines, 1):
-        speaker, delimiter, _ = line.partition(":")
-        segments.append(
-            {
-                "id": f"s{index}",
-                "text": line,
-                "speaker": speaker if delimiter and speaker in people else None,
-            }
-        )
+    if imported is not None:
+        segments = imports.source_segments(imported)
+        if len(segments) > 500 or any(len(s["text"]) > 3000 for s in segments):
+            raise FlowError(422, "Для протокола допустимы до 500 реплик, до 3000 символов в каждой.")
+    else:
+        segments = []
+        for index, line in enumerate(lines, 1):
+            speaker, delimiter, _ = line.partition(":")
+            segments.append(
+                {
+                    "id": f"s{index}",
+                    "text": line,
+                    "speaker": speaker if delimiter and speaker in people else None,
+                }
+            )
     if body["mode"] == "live":
         from .provider import analyze, ProviderError
 
@@ -222,7 +235,9 @@ def build_run(body):
         }
         for a in analysis["actions"]
     ]
-    run_id, meeting_id, source_id = uid(), uid(), uid()
+    run_id = uid()
+    meeting_id = imported["id"] if imported else uid()
+    source_id = imported["sourceRevisionId"] if imported else uid()
     meeting_title = (body.get("meetingTitle") or "").strip() or (
         f"Встреча {'.'.join(reversed(body['meetingDate'].split('-')))}"
     )
@@ -356,6 +371,18 @@ def create_app(path=None):
             )
         return {"ok": True}
 
+    @app.post("/api/meetings")
+    def save_meeting(command: imports.MeetingImport, user=Depends(owner)):
+        return imports.save_meeting(store, user, command)
+
+    @app.get("/api/meetings")
+    def list_meetings(user=Depends(owner)):
+        return {"meetings": imports.list_meetings(store, user)}
+
+    @app.get("/api/meetings/{meeting_id}")
+    def get_meeting(meeting_id: str, sourceRevisionId: str | None = None, user=Depends(owner)):
+        return imports.get_meeting(store, user, meeting_id, sourceRevisionId)
+
     @app.get("/api/runs")
     def list_runs(user=Depends(owner)):
         runs = store.list_runs(user)
@@ -363,6 +390,7 @@ def create_app(path=None):
             {
                 "id": r["meetingId"],
                 "runId": r["runId"],
+                "sourceRevisionId": r.get("sourceRevisionId"),
                 "title": r.get("meetingTitle") or f"Встреча {r['meetingDate']}",
                 "meetingDate": r["meetingDate"],
                 "timeZone": r["timeZone"],
@@ -380,7 +408,14 @@ def create_app(path=None):
 
     @app.post("/api/runs")
     def start(command: Start, user=Depends(owner)):
-        body = command.model_dump()
+        if (command.meetingId is None) != (command.sourceRevisionId is None):
+            raise FlowError(422, "Укажите встречу и редакцию.")
+        if command.meetingId:
+            body = command.model_dump()
+            saved = imports.get_meeting(store, user, command.meetingId, command.sourceRevisionId)
+            return store.start(user, body, lambda: build_run(body, saved))
+        # Deployed clients can retry receipt keys created before source references existed.
+        body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
         return store.start(user, body, lambda: build_run(body))
 
     @app.get("/api/runs/{run_id}")

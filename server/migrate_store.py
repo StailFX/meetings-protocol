@@ -24,6 +24,7 @@ TABLES = {
     "tasks": ("id", "owner", "run_id", "proposal_id", "data"),
     "questions": ("id", "owner", "data"),
     "agendas": ("id", "owner", "data"),
+    "imported_revisions": ("id", "owner", "meeting_id", "revision", "summary", "data"),
     "publications": ("id", "run_id", "owner", "snapshot"),
 }
 
@@ -114,6 +115,15 @@ def migrate(direction, sqlite_path, dsn):
         destination_connection(sqlite_path, dsn, to_pg) as target,
     ):
         for table, columns in TABLES.items():
+            if table == "imported_revisions":
+                # Pre-intake releases have no import table. Keep their source read-only.
+                exists = (source.execute("SELECT to_regclass('imported_revisions')").fetchone()[0]
+                          if not to_pg else source.execute(
+                              "SELECT name FROM sqlite_master WHERE type='table' AND name='imported_revisions'"
+                          ).fetchone())
+                if not exists:
+                    counts[table] = 0
+                    continue
             markers = ", ".join(["%s" if to_pg else "?"] * len(columns))
             insert = (
                 f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({markers})"

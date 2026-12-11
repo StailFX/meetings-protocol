@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 
+from . import imported_meetings as imports
 from .store import Store
 
 
@@ -45,6 +46,7 @@ class PostgresStore(Store):
                         snapshot TEXT NOT NULL
                     );
                 """)
+                db.execute(imports.SCHEMA)
             PostgresSaver(db).setup()
 
     def connect(self):

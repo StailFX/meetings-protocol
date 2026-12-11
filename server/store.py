@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from . import imported_meetings as imports
 from .workflow import TransactionSaver, drive_review, review_state, setup_checkpoints
 
 
@@ -49,6 +50,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS publications(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     owner TEXT NOT NULL, snapshot TEXT NOT NULL);
             """)
+            db.execute(imports.SCHEMA)
             setup_checkpoints(db)
 
     def connect(self):
@@ -293,14 +295,17 @@ class Store:
                     db, "SELECT data FROM runs WHERE owner=?", (owner,)
                 )
             ]
-            run = next(
-                (
-                    r
-                    for r in runs
-                    if r.get("meetingId") == meeting_id or r.get("runId") == meeting_id
-                ),
-                None,
-            )
+            revision_id = segment_id.partition(":")[0] if segment_id and ":" in segment_id else None
+            saved = imports.find_revision(self, db, owner, meeting_id, revision_id)
+            if saved:
+                same_revision = next((r for r in runs if r["meetingId"] == meeting_id
+                                      and r.get("sourceRevisionId") == saved["sourceRevisionId"]), {})
+                run = dict(saved, meetingId=meeting_id, meetingTitle=saved["title"],
+                           runId=same_revision.get("runId"), mode=same_revision.get("mode"),
+                           segments=imports.source_segments(saved))
+            else:
+                run = next((r for r in runs if r.get("meetingId") == meeting_id or
+                            r.get("runId") == meeting_id), None)
             if not run:
                 raise FlowError(404, "Встреча не найдена.")
             segments = run.get("segments", [])

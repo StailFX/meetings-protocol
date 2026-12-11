@@ -126,7 +126,8 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual([card["id"]], result["taskIds"])
         self.assertEqual(card["quote"], MEETING["transcript"].splitlines()[0])
         self.assertEqual(
-            self.store.list_items("team", "questions"), run["openQuestions"]
+            self.store.list_items("team", "questions"),
+            [dict(run["openQuestions"][0], status="open", revision=1, meetingTitle=run["meetingTitle"])],
         )
         self.assertEqual(self.store.list_items("outsider", "tasks"), [])
         with self.assertRaises(FlowError) as error:
