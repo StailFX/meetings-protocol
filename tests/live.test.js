@@ -135,3 +135,67 @@ test('keeps unsaved input on revision conflict and shows current server values',
   await waitFor(() => expect(card.getByText(/^Сейчас на сервере: Версия коллеги/)).toBeTruthy())
   expect(card.getByLabelText('Формулировка').value).toBe('Моя версия')
 })
+
+test('replays a lost creation receipt on reload, then resumes through GET on the next reload', async () => {
+  const commands = []
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs/run1') return response(base)
+    commands.push(JSON.parse(options.body))
+    if (commands.length === 1) throw Error('Disconnected after commit')
+    return response(base)
+  })
+  let ui = render(React.createElement(LiveProtocol))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Первое поручение' } })
+  const submit = screen.getByRole('button', { name: 'Создать черновик' })
+  expect(submit.disabled).toBe(true)
+  expect(screen.getByText(/Укажите хотя бы одного участника/)).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: ' , ; ' } })
+  expect(submit.disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  ui.unmount()
+  ui = render(React.createElement(LiveProtocol))
+  await screen.findAllByRole('article')
+  expect(commands).toHaveLength(2)
+  expect(commands[1]).toEqual(commands[0])
+  ui.unmount()
+  render(React.createElement(LiveProtocol))
+  await screen.findAllByRole('article')
+  expect(commands).toHaveLength(2)
+})
+
+test('drops a definitively rejected creation and does not resubmit it on reload', async () => {
+  let posts = 0
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/session') return response({ ok: true })
+    posts++
+    return response({ detail: 'Неверные поля' }, 422)
+  })
+  const ui = render(React.createElement(LiveProtocol))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  expect((await screen.findByRole('alert')).textContent).toContain('Неверные поля')
+  ui.unmount()
+  render(React.createElement(LiveProtocol))
+  await screen.findByLabelText('Расшифровка')
+  expect(posts).toBe(1)
+})
+
+test('allows an explicit manual submission after the live provider rejects a run', async () => {
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (JSON.parse(options.body).mode === 'live') return response({ detail: 'Провайдер недоступен' }, 503)
+    return response(base)
+  })
+  render(React.createElement(LiveProtocol))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  expect((await screen.findByRole('alert')).textContent).toContain('Провайдер недоступен')
+  fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  await screen.findAllByRole('article')
+})

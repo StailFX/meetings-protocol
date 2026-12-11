@@ -21,10 +21,13 @@ export type Run = {
   openQuestions: { text: string; segmentId: string }[]
 }
 
+export const activeRunKey = 'replica.protocol.active.v1'
+
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public fromService = false,
   ) {
     super(message)
   }
@@ -46,28 +49,70 @@ export async function api<T>(path: string, body?: object): Promise<T> {
   const value = await response.json().catch(() => null)
   if (!response.ok || value === null) {
     const message = typeof value?.detail === 'string' ? value.detail : 'Сервис протокола не вернул результат.'
-    throw new ApiError(response.status, message)
+    throw new ApiError(response.status, message, typeof value?.detail === 'string')
   }
   return value as T
 }
 
-// Keep the same request ID when the server committed but the client missed the response.
-// Store a digest so an unacknowledged request never leaves meeting text in browser storage.
-export async function mutate<T>(path: string, body: object): Promise<T> {
-  const key = 'replica.protocol.pending.v1'
-  const payload = new TextEncoder().encode(JSON.stringify([path, body]))
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', payload))
-  const signature = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
-  let previous: { signature?: string; requestId?: string } | null = null
+// A tab holds only its unacknowledged command so a reload can replay it verbatim.
+const pendingKey = 'replica.protocol.pending.v2'
+type Command = { path: string; body: Record<string, unknown>; requestId: string }
+export function pendingCommand(): Command | null {
+  const serialized = sessionStorage.getItem(pendingKey)
+  if (!serialized) return null
   try {
-    previous = JSON.parse(sessionStorage.getItem(key) || 'null')
+    const command = JSON.parse(serialized)
+    if (
+      typeof command?.requestId === 'string' &&
+      typeof command.path === 'string' &&
+      /^\/runs(?:\/[A-Za-z0-9_-]+\/(?:answer|publish))?$/.test(command.path) &&
+      command.body &&
+      typeof command.body === 'object' &&
+      !Array.isArray(command.body)
+    )
+      return command
   } catch {
-    /* discard invalid session data */
+    /* an interrupted or old tab may contain invalid session data */
   }
-  const requestId =
-    previous?.signature === signature && previous.requestId ? previous.requestId : crypto.randomUUID()
-  sessionStorage.setItem(key, JSON.stringify({ signature, requestId }))
-  const result = await api<T>(path, { ...body, requestId })
-  sessionStorage.removeItem(key)
-  return result
+  sessionStorage.removeItem(pendingKey)
+  return null
+}
+
+async function submitCommand<T>(command: Command): Promise<T> {
+  const clear = () => {
+    if (pendingCommand()?.requestId === command.requestId) sessionStorage.removeItem(pendingKey)
+  }
+  try {
+    const result = await api<T>(command.path, { ...command.body, requestId: command.requestId })
+    if (command.path === '/runs') {
+      const run = result as Run
+      localStorage.setItem(activeRunKey, run.runId)
+    }
+    clear()
+    return result
+  } catch (error) {
+    if (error instanceof ApiError) {
+      const finalClientError = error.status >= 400 && error.status < 500 && error.status !== 425
+      // The service releases its creation receipt on a provider failure, so manual start stays available.
+      const providerRejected = command.path === '/runs' && error.status === 503 && error.fromService
+      if (finalClientError || providerRejected) clear()
+    }
+    throw error
+  }
+}
+
+export function replay(command: Command): Promise<Run | { run: Run }> {
+  return submitCommand(command)
+}
+
+export function mutate<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const previous = pendingCommand()
+  if (previous && (previous.path !== path || JSON.stringify(previous.body) !== JSON.stringify(body))) {
+    throw new Error(
+      'В этой вкладке остался запрос без подтверждения. Обновите страницу для восстановления результата.',
+    )
+  }
+  const command = previous ?? { path, body, requestId: crypto.randomUUID() }
+  sessionStorage.setItem(pendingKey, JSON.stringify(command))
+  return submitCommand<T>(command)
 }

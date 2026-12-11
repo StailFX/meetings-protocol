@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, ApiError, mutate } from './protocolApi'
+import { activeRunKey, api, ApiError, mutate, pendingCommand, replay } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
 
-const lastRun = 'replica.protocol.active.v1'
 const initialDate = () => {
   const local = new Date()
   return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
@@ -11,7 +10,7 @@ const initialDate = () => {
 function startParams() {
   const url = new URL(window.location.href)
   return {
-    runId: url.searchParams.get('runId') || localStorage.getItem(lastRun),
+    runId: url.searchParams.get('runId') || localStorage.getItem(activeRunKey),
     segmentId: url.searchParams.get('segmentId'),
   }
 }
@@ -19,10 +18,10 @@ function startParams() {
 function remember(runId: string | null) {
   const url = new URL(window.location.href)
   if (runId) {
-    localStorage.setItem(lastRun, runId)
+    localStorage.setItem(activeRunKey, runId)
     url.searchParams.set('runId', runId)
   } else {
-    localStorage.removeItem(lastRun)
+    localStorage.removeItem(activeRunKey)
     url.searchParams.delete('runId')
     url.searchParams.delete('segmentId')
   }
@@ -178,6 +177,14 @@ export default function LiveProtocol({
   const [mode, setMode] = useState<'live' | 'manual'>('live')
   const [text, setText] = useState('')
   const [names, setNames] = useState('')
+  const participants = [
+    ...new Set(
+      names
+        .split(/[,;\n]+/)
+        .map((x) => x.trim())
+        .filter(Boolean),
+    ),
+  ]
   const [meetingDate, setMeetingDate] = useState(initialDate)
   const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow')
   const [drafts, setDrafts] = useState<Drafts>({})
@@ -197,7 +204,26 @@ export default function LiveProtocol({
     setError('')
     ;(async () => {
       await api('/session')
-      const restored = resumeId ? await api<Run>('/runs/' + encodeURIComponent(resumeId)) : null
+      if (!active) return
+      const pending = pendingCommand()
+      let target = resumeId
+      if (pending) {
+        if (pending.path === '/runs') {
+          const saved = pending.body
+          if (typeof saved.transcript === 'string') setText(saved.transcript)
+          if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
+          if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
+          if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
+          if (saved.mode === 'manual' || saved.mode === 'live') setMode(saved.mode)
+        }
+        const result = await replay(pending)
+        if (!active) return
+        const resumed = 'run' in result ? result.run : result
+        // Honor an explicit link to another run even if an old command finishes.
+        target = new URLSearchParams(location.search).get('runId') || resumed.runId
+        remember(target)
+      }
+      const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target)) : null
       if (active) setRun(restored)
     })()
       .catch((err) => {
@@ -252,14 +278,7 @@ export default function LiveProtocol({
 
   function start() {
     void perform(async () => {
-      const participants = [
-        ...new Set(
-          names
-            .split(/[,;\n]+/)
-            .map((x) => x.trim())
-            .filter(Boolean),
-        ),
-      ]
+      if (!participants.length) throw new Error('Укажите хотя бы одного участника.')
       const value = await mutate<Run>('/runs', {
         mode,
         transcript: text,
@@ -411,9 +430,14 @@ export default function LiveProtocol({
                   disabled={busy}
                   required
                   value={names}
+                  aria-label="Участники"
+                  aria-describedby="replica-roster-hint"
                   placeholder="Анна, Олег"
                   onChange={(e) => setNames(e.target.value)}
                 />
+                <small id="replica-roster-hint">
+                  Укажите хотя бы одного участника. Имена разделяйте запятыми.
+                </small>
               </label>
               <label>
                 Способ разбора
@@ -427,7 +451,7 @@ export default function LiveProtocol({
                 </select>
               </label>
             </div>
-            <button className="protocol-primary" disabled={busy || !text.trim()}>
+            <button className="protocol-primary" disabled={busy || !text.trim() || !participants.length}>
               {busy ? 'Создаём черновик…' : 'Создать черновик'}
             </button>
           </form>
