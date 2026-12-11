@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { activeRunKey, api, ApiError, mutate, pendingCommand, replay } from './protocolApi'
+import { activeRunKey, api, ApiError, mutate, pendingCommand, rejectedInput, replay } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
 
 const initialDate = () => {
@@ -207,15 +207,15 @@ export default function LiveProtocol({
       if (!active) return
       const pending = pendingCommand()
       let target = resumeId
+      const saved = pending?.path === '/runs' ? pending.body : !target ? rejectedInput() : null
+      if (saved) {
+        if (typeof saved.transcript === 'string') setText(saved.transcript)
+        if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
+        if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
+        if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
+        if (saved.mode === 'manual' || saved.mode === 'live') setMode(saved.mode)
+      }
       if (pending) {
-        if (pending.path === '/runs') {
-          const saved = pending.body
-          if (typeof saved.transcript === 'string') setText(saved.transcript)
-          if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
-          if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
-          if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
-          if (saved.mode === 'manual' || saved.mode === 'live') setMode(saved.mode)
-        }
         const result = await replay(pending)
         if (!active) return
         const resumed = 'run' in result ? result.run : result
@@ -228,7 +228,7 @@ export default function LiveProtocol({
     })()
       .catch((err) => {
         if (active) {
-          setRestoreError(true)
+          setRestoreError(!(err instanceof ApiError && err.code === 'provider_failed' && !resumeId))
           setError(message(err))
         }
       })
