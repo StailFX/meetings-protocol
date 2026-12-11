@@ -4,6 +4,7 @@ Object.defineProperty(global, 'crypto', { value: require('node:crypto').webcrypt
 global.TextEncoder = require('node:util').TextEncoder
 const { render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
 const LiveProtocol = require('../src/LiveProtocol').default
+const { setApiBaseUrl, sessionTokenKey } = require('../src/protocolApi')
 
 const base = {
   runId: 'run1',
@@ -47,10 +48,12 @@ function response(data, status = 200) {
 beforeEach(() => {
   localStorage.clear()
   sessionStorage.clear()
+  setApiBaseUrl(undefined)
   history.replaceState(null, '', '/')
   global.fetch = jest.fn()
 })
 afterEach(() => {
+  setApiBaseUrl(undefined)
   delete global.fetch
 })
 
@@ -203,4 +206,68 @@ test('allows an explicit manual submission after the live provider rejects a run
   fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
+})
+
+test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token, retries GET on 401, and syncs embedded URLs', async () => {
+  const token1 = 'a'.repeat(64)
+  const token2 = 'b'.repeat(64)
+  let sessionCalls = 0
+  let getRunCalls = 0
+  const calls = []
+  fetch.mockImplementation(async (url, options = {}) => {
+    calls.push({ url, options })
+    if (url === 'https://replica.readmepls.ru/api/session') {
+      sessionCalls++
+      return response({ ok: true, sessionToken: sessionCalls === 1 ? token1 : token2 })
+    }
+    if (url === 'https://replica.readmepls.ru/api/runs') {
+      return response(base)
+    }
+    if (url === 'https://replica.readmepls.ru/api/runs/run2') {
+      getRunCalls++
+      if (getRunCalls === 1) return response({ detail: 'Откройте сеанс редактора.' }, 401)
+      return response({ ...base, runId: 'run2', meetingTitle: 'Вторая встреча' })
+    }
+    throw Error(url)
+  })
+  const navigated = []
+  render(
+    React.createElement(LiveProtocol, {
+      context: {
+        embedded: true,
+        basePath: '/meetings-intake',
+        apiBaseUrl: 'https://replica.readmepls.ru/api',
+        navigate: (path) => navigated.push(path),
+        services: {
+          listMeetings: async () => [
+            { id: 'meet1', runId: 'run1', title: 'Первая встреча', meetingDate: '2026-12-11' },
+            { id: 'meet2', runId: 'run2', title: 'Вторая встреча', meetingDate: '2026-12-12' },
+          ],
+        },
+      },
+    }),
+  )
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  await screen.findAllByRole('article')
+
+  expect(sessionStorage.getItem(sessionTokenKey)).toBe(token1)
+  expect(window.location.search).toBe('')
+  expect(navigated).toEqual(['/protocols/run1'])
+  const postCall = calls.find((c) => c.url === 'https://replica.readmepls.ru/api/runs')
+  expect(postCall.options.credentials).toBe('include')
+  expect(postCall.options.headers['X-Replica-Session']).toBe(token1)
+
+  fireEvent.change(screen.getByLabelText('Сохранённые встречи'), { target: { value: 'run2' } })
+  await screen.findByRole('heading', { name: 'Вторая встреча' })
+  expect(navigated).toEqual(['/protocols/run1', '/protocols/run2'])
+  expect(getRunCalls).toBe(2)
+  expect(sessionStorage.getItem(sessionTokenKey)).toBe(token2)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Новая встреча' }))
+  await screen.findByLabelText('Расшифровка')
+  expect(navigated).toEqual(['/protocols/run1', '/protocols/run2', '/protocols'])
+  expect(window.location.search).toBe('')
 })

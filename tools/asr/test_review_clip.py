@@ -6,7 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from review_clip import compare, main, read_clip, transcribe_clip
+try:
+    from review_clip import compare, main, read_clip, transcribe_clip
+except ImportError:
+    from .review_clip import compare, main, read_clip, transcribe_clip
 
 
 class ReviewClipTest(unittest.TestCase):
@@ -74,3 +77,7 @@ class ReviewClipTest(unittest.TestCase):
         engine.transcribe.side_effect = RuntimeError("model failed")
         with self.assertRaises(RuntimeError):
             transcribe_clip(engine, [], 0, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

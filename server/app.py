@@ -4,6 +4,8 @@ import hashlib
 import os
 import re
 import secrets
+import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
@@ -167,8 +169,11 @@ def iso_date(value):
 
 def owner(request: Request):
     token = request.cookies.get(COOKIE, "")
-    if not re.fullmatch(r"[0-9a-f]{64}", token):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", token):
+        token = request.headers.get("x-replica-session", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", token):
         raise FlowError(401, "Откройте сеанс редактора.")
+    token = token.lower()
     if os.environ.get("REPLICA_SHARED_WORKSPACE", "").strip().lower() in (
         "1",
         "true",
@@ -290,6 +295,70 @@ def _allowed_hosts():
     return hosts + extra, set(extra)
 
 
+def _cors_origins():
+    raw = os.environ.get("REPLICA_CORS_ORIGINS", "")
+    if not raw.strip():
+        return set()
+    origins = set()
+    for entry in raw.split(","):
+        origin = entry.strip()
+        if not origin or "*" in origin:
+            raise ValueError(f"Invalid REPLICA_CORS_ORIGINS entry: {origin!r}")
+        parsed = urlparse(origin)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError(f"Invalid REPLICA_CORS_ORIGINS entry: {origin!r}") from None
+        host = (parsed.hostname or "").lower()
+        labels = host.split(".") if host else []
+        valid_host = bool(
+            labels
+            and all(
+                1 <= len(label) <= 63
+                and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                for label in labels
+            )
+        )
+        valid = bool(
+            parsed.username is None
+            and parsed.password is None
+            and not parsed.path
+            and not parsed.params
+            and not parsed.query
+            and not parsed.fragment
+            and valid_host
+            and origin == f"{parsed.scheme}://{parsed.netloc}"
+        )
+        if valid and parsed.scheme == "https":
+            valid = port is None and parsed.netloc == host
+        elif valid and parsed.scheme == "http":
+            valid = (
+                host in ("localhost", "127.0.0.1")
+                and port is not None
+                and 1 <= port <= 65535
+                and parsed.netloc == f"{host}:{port}"
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"Invalid REPLICA_CORS_ORIGINS entry: {origin!r}")
+        origins.add(origin)
+    return origins
+
+
+def _positive_limit(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return 0
+    try:
+        limit = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a non-negative integer") from None
+    if limit < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return limit
+
+
 def create_app(path=None):
     dsn = os.environ.get("REPLICA_DATABASE_URL")
     if path is None and dsn is not None:
@@ -305,6 +374,25 @@ def create_app(path=None):
             or Path.home() / ".local/share/replica-f2/flow.sqlite3"
         )
     allowed_hosts, external_hosts = _allowed_hosts()
+    cors_origins = _cors_origins()
+    max_live_runs_per_hour = _positive_limit("REPLICA_MAX_LIVE_RUNS_PER_HOUR")
+    live_run_times = []
+    live_run_lock = threading.Lock()
+
+    def check_live_quota():
+        if max_live_runs_per_hour <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - 3600.0
+        with live_run_lock:
+            live_run_times[:] = [ts for ts in live_run_times if ts > cutoff]
+            if len(live_run_times) >= max_live_runs_per_hour:
+                raise FlowError(
+                    429,
+                    "Превышен часовой лимит разборов GigaChat. Повторите позже или используйте ручной разбор.",
+                    code="live_quota_exceeded",
+                )
+            live_run_times.append(now)
     secure_cookies = os.environ.get("REPLICA_SECURE_COOKIES", "").strip().lower() in (
         "1",
         "true",
@@ -315,8 +403,40 @@ def create_app(path=None):
 
     @app.middleware("http")
     async def local_pilot(request, call_next):
+        origin = request.headers.get("origin")
+
+        def add_cors_headers(response):
+            if origin in cors_origins:
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Access-Control-Allow-Credentials"] = "true"
+                existing_vary = [
+                    item.strip()
+                    for item in response.headers.get("Vary", "").split(",")
+                    if item.strip()
+                ]
+                if "Origin" not in existing_vary:
+                    existing_vary.append("Origin")
+                response.headers["Vary"] = ", ".join(existing_vary)
+            return response
+
+        if request.method == "OPTIONS" and request.url.path.startswith("/api/"):
+            if origin not in cors_origins:
+                return JSONResponse(
+                    {"detail": "Недопустимый источник запроса."}, status_code=403
+                )
+            response = Response(status_code=204)
+            response.headers.update(
+                {
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Credentials": "true",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Replica-Session",
+                    "Access-Control-Max-Age": "600",
+                    "Vary": "Origin",
+                }
+            )
+            return response
         if request.method == "POST":
-            origin = request.headers.get("origin")
             if origin:
                 parsed = urlparse(origin)
                 host = (parsed.hostname or "").lower()
@@ -326,18 +446,18 @@ def create_app(path=None):
                     and parsed.port is None
                     and host in external_hosts
                 )
-                if not (is_loopback or is_allowed_external):
-                    return JSONResponse(
+                if not (is_loopback or is_allowed_external or origin in cors_origins):
+                    return add_cors_headers(JSONResponse(
                         {"detail": "Недопустимый источник запроса."}, status_code=403
-                    )
+                    ))
             if (
                 request.headers.get("content-type", "").split(";")[0]
                 != "application/json"
             ):
-                return JSONResponse({"detail": "Ожидается JSON."}, status_code=415)
+                return add_cors_headers(JSONResponse({"detail": "Ожидается JSON."}, status_code=415))
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
-        return response
+        return add_cors_headers(response)
 
     @app.exception_handler(FlowError)
     async def flow_error(request, exc):
@@ -359,17 +479,23 @@ def create_app(path=None):
 
     @app.get("/api/session")
     def session(request: Request, response: Response):
-        if not re.fullmatch(r"[0-9a-f]{64}", request.cookies.get(COOKIE, "")):
-            response.set_cookie(
-                COOKIE,
-                secrets.token_hex(32),
-                httponly=True,
-                secure=secure_cookies,
-                samesite="strict",
-                path="/api",
-                max_age=2592000,
-            )
-        return {"ok": True}
+        cookie_token = request.cookies.get(COOKIE, "")
+        header_token = request.headers.get("x-replica-session", "")
+        token = cookie_token if re.fullmatch(r"[0-9a-fA-F]{64}", cookie_token) else header_token
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", token):
+            token = secrets.token_hex(32)
+        else:
+            token = token.lower()
+        response.set_cookie(
+            COOKIE,
+            token,
+            httponly=True,
+            secure=secure_cookies,
+            samesite="none" if (secure_cookies and cors_origins) else "strict",
+            path="/api",
+            max_age=2592000,
+        )
+        return {"ok": True, "sessionToken": token}
 
     @app.post("/api/meetings")
     def save_meeting(command: imports.MeetingImport, user=Depends(owner)):
@@ -413,10 +539,20 @@ def create_app(path=None):
         if command.meetingId:
             body = command.model_dump()
             saved = imports.get_meeting(store, user, command.meetingId, command.sourceRevisionId)
-            return store.start(user, body, lambda: build_run(body, saved))
+            def build_imported():
+                if command.mode == "live":
+                    check_live_quota()
+                return build_run(body, saved)
+
+            return store.start(user, body, build_imported)
         # Deployed clients can retry receipt keys created before source references existed.
         body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
-        return store.start(user, body, lambda: build_run(body))
+        def build_new():
+            if command.mode == "live":
+                check_live_quota()
+            return build_run(body)
+
+        return store.start(user, body, build_new)
 
     @app.get("/api/runs/{run_id}")
     def status(run_id: str, user=Depends(owner)):

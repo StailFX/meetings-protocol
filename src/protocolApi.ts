@@ -23,6 +23,66 @@ export type Run = {
 }
 
 export const activeRunKey = 'replica.protocol.active.v1'
+export const sessionTokenKey = 'replica.session.token.v1'
+
+const brojsHosts = new Set(['ift-1.brojs.ru', 'static.brojs.ru'])
+const defaultCrossOriginApiBaseUrl = 'https://replica.readmepls.ru/api'
+
+let configuredBaseUrl: string | undefined
+let memorySessionToken: string | null = null
+let sessionReadyForBase: string | null = null
+let sessionInFlight: Promise<string | null> | null = null
+
+export function setApiBaseUrl(url?: string): void {
+  const normalized = url?.trim().replace(/\/+$/, '') || undefined
+  if (normalized !== configuredBaseUrl) {
+    configuredBaseUrl = normalized
+    sessionReadyForBase = null
+    sessionInFlight = null
+  }
+}
+
+export function resolveApiBaseUrl(explicit?: string): string {
+  const candidate = (explicit ?? configuredBaseUrl)?.trim()
+  if (candidate) return candidate.replace(/\/+$/, '')
+  if (typeof window !== 'undefined' && brojsHosts.has(window.location.hostname.toLowerCase())) {
+    return defaultCrossOriginApiBaseUrl
+  }
+  return '/api'
+}
+
+export function isCrossOrigin(baseUrl: string): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    return new URL(baseUrl, window.location.href).origin !== window.location.origin
+  } catch {
+    return false
+  }
+}
+
+function readSessionToken(): string | null {
+  try {
+    const stored = sessionStorage.getItem(sessionTokenKey)
+    if (stored) {
+      memorySessionToken = stored
+      return stored
+    }
+    memorySessionToken = null
+    return null
+  } catch {
+    return memorySessionToken
+  }
+}
+
+function writeSessionToken(token: string | null): void {
+  memorySessionToken = token
+  try {
+    if (token) sessionStorage.setItem(sessionTokenKey, token)
+    else sessionStorage.removeItem(sessionTokenKey)
+  } catch {
+    /* in-memory fallback remains populated */
+  }
+}
 
 export class ApiError extends Error {
   constructor(
@@ -34,20 +94,91 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, body?: object): Promise<T> {
-  const options: RequestInit = { credentials: 'same-origin', cache: 'no-store' }
-  if (body) {
-    options.method = 'POST'
-    options.headers = { 'Content-Type': 'application/json' }
-    options.body = JSON.stringify(body)
-  }
+async function fetchJson(url: string, options: RequestInit): Promise<{ response: Response; value: any }> {
   let response: Response
   try {
-    response = await fetch('/api' + path, options)
+    response = await fetch(url, options)
   } catch {
     throw new ApiError(0, 'Нет связи с сервисом протокола. Проверьте подключение и повторите запрос.')
   }
   const value = await response.json().catch(() => null)
+  return { response, value }
+}
+
+async function fetchSession(baseUrl: string, force: boolean): Promise<{ ok: boolean; sessionToken?: string }> {
+  const crossOrigin = isCrossOrigin(baseUrl)
+  const options: RequestInit = {
+    credentials: crossOrigin ? 'include' : 'same-origin',
+    cache: 'no-store',
+  }
+  if (!force) {
+    const existing = readSessionToken()
+    if (existing) options.headers = { 'X-Replica-Session': existing }
+  }
+  const { response, value } = await fetchJson(baseUrl + '/session', options)
+  if (!response.ok || value === null) {
+    const message = typeof value?.detail === 'string' ? value.detail : 'Сервис протокола не вернул результат.'
+    throw new ApiError(response.status, message, typeof value?.code === 'string' ? value.code : undefined)
+  }
+  if (typeof value.sessionToken === 'string' && value.sessionToken) {
+    writeSessionToken(value.sessionToken)
+  }
+  sessionReadyForBase = baseUrl
+  return value as { ok: boolean; sessionToken?: string }
+}
+
+export async function ensureSession(force = false): Promise<string | null> {
+  const baseUrl = resolveApiBaseUrl()
+  if (!force && sessionReadyForBase === baseUrl && readSessionToken()) {
+    return readSessionToken()
+  }
+  if (!force && sessionInFlight) return sessionInFlight
+  const task = fetchSession(baseUrl, force)
+    .then(() => readSessionToken())
+    .finally(() => {
+      if (sessionInFlight === task) sessionInFlight = null
+    })
+  sessionInFlight = task
+  return task
+}
+
+export async function api<T>(path: string, body?: object): Promise<T> {
+  const baseUrl = resolveApiBaseUrl()
+  if (path === '/session') {
+    return (await fetchSession(baseUrl, false)) as T
+  }
+  if (sessionReadyForBase !== baseUrl && !readSessionToken()) {
+    await ensureSession(false)
+  }
+  const crossOrigin = isCrossOrigin(baseUrl)
+  const execute = () => {
+    const options: RequestInit = {
+      credentials: crossOrigin ? 'include' : 'same-origin',
+      cache: 'no-store',
+    }
+    const headers: Record<string, string> = {}
+    const token = readSessionToken()
+    if (token) headers['X-Replica-Session'] = token
+    if (body) {
+      options.method = 'POST'
+      headers['Content-Type'] = 'application/json'
+      options.body = JSON.stringify(body)
+    }
+    if (Object.keys(headers).length > 0) options.headers = headers
+    return fetchJson(baseUrl + path, options)
+  }
+
+  let { response, value } = await execute()
+  if (response.status === 401) {
+    writeSessionToken(null)
+    sessionReadyForBase = null
+    if (!body) {
+      await ensureSession(true)
+      const retried = await execute()
+      response = retried.response
+      value = retried.value
+    }
+  }
   if (!response.ok || value === null) {
     const message = typeof value?.detail === 'string' ? value.detail : 'Сервис протокола не вернул результат.'
     throw new ApiError(response.status, message, typeof value?.code === 'string' ? value.code : undefined)

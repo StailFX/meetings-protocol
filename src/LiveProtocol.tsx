@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react'
-import { activeRunKey, api, ApiError, mutate, pendingCommand, rejectedInput, replay } from './protocolApi'
+import {
+  activeRunKey,
+  api,
+  ApiError,
+  mutate,
+  pendingCommand,
+  rejectedInput,
+  replay,
+  setApiBaseUrl,
+} from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
 
 export type ProtocolMeetingItem = {
@@ -15,6 +24,7 @@ export type ProtocolContext = {
   basePath?: string
   route?: string
   embedded?: boolean
+  apiBaseUrl?: string
   navigate?: (path: string) => void
   onChanged?: (entity: 'run' | 'task' | 'question') => void
   services?: {
@@ -246,6 +256,10 @@ export default function LiveProtocol({
       ? `${(context.basePath ?? '/').replace(/\/$/, '')}/board`
       : boardUrl || new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href
 
+  if (context?.apiBaseUrl !== undefined) {
+    setApiBaseUrl(context.apiBaseUrl)
+  }
+
   const refreshMeetings = () => {
     if (!context?.services?.listMeetings) return
     void context.services.listMeetings().then(setMeetings).catch(() => {})
@@ -253,11 +267,14 @@ export default function LiveProtocol({
 
   useEffect(() => {
     const requested = routeRunId(context?.route)
-    if (requested && requested !== resumeId) setResumeId(requested)
+    if (requested && requested !== resumeId && requested !== run?.runId) setResumeId(requested)
   }, [context?.route])
 
   useEffect(() => {
     let active = true
+    if (context?.apiBaseUrl !== undefined) {
+      setApiBaseUrl(context.apiBaseUrl)
+    }
     setRestoring(true)
     setRestoreError(false)
     setError('')
@@ -283,6 +300,9 @@ export default function LiveProtocol({
         // Honor an explicit link to another run even if an old command finishes.
         target = routeRunId(context?.route) || new URLSearchParams(location.search).get('runId') || resumed.runId
         remember(target, context?.embedded)
+        if (context?.embedded && context.navigate && target && routeRunId(context.route) !== target) {
+          context.navigate('/protocols/' + encodeURIComponent(target))
+        }
       }
       const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target)) : null
       if (active) setRun(restored)
@@ -305,7 +325,7 @@ export default function LiveProtocol({
     return () => {
       active = false
     }
-  }, [resumeId, attempt])
+  }, [resumeId, attempt, context?.apiBaseUrl])
 
   useEffect(() => {
     if (!sourceId || !run || restoring) return

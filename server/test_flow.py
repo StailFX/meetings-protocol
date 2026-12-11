@@ -311,3 +311,157 @@ class FlowTest(unittest.TestCase):
             c2.get("/api/session")
             c1.post("/api/demo/seed", json={})
             self.assertEqual(len(c2.get("/api/tasks").json()["tasks"]), 5)
+
+    def test_cors_preflight_headers_samesite_and_header_session_auth(self):
+        from unittest.mock import patch
+
+        for bad in (
+            "*",
+            "https://ift-1.brojs.ru:443",
+            "https://ift-1.brojs.ru/app",
+            "https://ift-1.brojs.ru:",
+            "https://bad..host.ru",
+            "http://ift-1.brojs.ru:8080",
+            "http://localhost",
+            "https://*.brojs.ru",
+        ):
+            with patch.dict("os.environ", {"REPLICA_CORS_ORIGINS": bad}, clear=False):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                    create_app(self.path)
+
+        env = {
+            "REPLICA_ALLOWED_HOSTS": "replica.readmepls.ru",
+            "REPLICA_SECURE_COOKIES": "1",
+            "REPLICA_CORS_ORIGINS": "https://ift-1.brojs.ru,http://localhost:5174",
+        }
+        with patch.dict("os.environ", env, clear=False):
+            app = create_app(self.path)
+            client = TestClient(app, base_url="https://replica.readmepls.ru")
+            origin = "https://ift-1.brojs.ru"
+
+            # Disallowed and missing Origin on OPTIONS preflight -> 403 JSON
+            bad_opt = client.options("/api/runs", headers={"Origin": "https://evil.example"})
+            self.assertEqual(bad_opt.status_code, 403)
+            self.assertNotIn("access-control-allow-origin", bad_opt.headers)
+            missing_opt = client.options("/api/runs")
+            self.assertEqual(missing_opt.status_code, 403)
+
+            # Allowed Origin on OPTIONS preflight -> 204 with exact headers
+            preflight = client.options("/api/runs", headers={"Origin": origin})
+            self.assertEqual(preflight.status_code, 204)
+            self.assertEqual(preflight.headers.get("access-control-allow-origin"), origin)
+            self.assertEqual(preflight.headers.get("access-control-allow-credentials"), "true")
+            self.assertEqual(preflight.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS")
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-headers"),
+                "Content-Type, X-Replica-Session",
+            )
+            self.assertEqual(preflight.headers.get("access-control-max-age"), "600")
+            self.assertEqual(preflight.headers.get("vary"), "Origin")
+
+            # Unauthenticated GET returns 401 WITH CORS headers (not duplicated)
+            unauth = client.get("/api/runs", headers={"Origin": origin})
+            self.assertEqual(unauth.status_code, 401)
+            self.assertEqual(unauth.headers.get_list("access-control-allow-origin"), [origin])
+            self.assertEqual(unauth.headers.get_list("access-control-allow-credentials"), ["true"])
+            self.assertEqual(unauth.headers.get_list("vary"), ["Origin"])
+
+            # GET /api/session mints token and sets SameSite=None; Secure cookie
+            sess = client.get("/api/session", headers={"Origin": origin})
+            self.assertEqual(sess.status_code, 200)
+            body = sess.json()
+            self.assertTrue(body["ok"])
+            token = body["sessionToken"]
+            self.assertRegex(token, r"^[0-9a-f]{64}$")
+            cookie_header = sess.headers.get("set-cookie", "")
+            self.assertIn("Secure", cookie_header)
+            self.assertIn("SameSite=none", cookie_header.lower().replace("samesite=", "SameSite="))
+            self.assertEqual(sess.headers.get_list("access-control-allow-origin"), [origin])
+
+            # Cookie-less client authenticates via X-Replica-Session header across POST and GET
+            header_client = TestClient(app, base_url="https://replica.readmepls.ru")
+            header_client.cookies.clear()
+            created = header_client.post(
+                "/api/runs",
+                json=dict(self.input, requestId="cors-header-run"),
+                headers={"Origin": origin, "X-Replica-Session": token},
+            )
+            self.assertEqual(created.status_code, 200, created.text)
+            self.assertEqual(created.headers.get_list("access-control-allow-origin"), [origin])
+            self.assertEqual(created.headers.get_list("access-control-allow-credentials"), ["true"])
+            run_id = created.json()["runId"]
+
+            header_client.cookies.clear()
+            fetched = header_client.get(
+                f"/api/runs/{run_id}",
+                headers={"Origin": origin, "X-Replica-Session": token},
+            )
+            self.assertEqual(fetched.status_code, 200, fetched.text)
+            self.assertEqual(fetched.json()["runId"], run_id)
+            self.assertEqual(fetched.headers.get_list("access-control-allow-origin"), [origin])
+
+            # GET /api/session preserves valid X-Replica-Session token without cookies
+            header_client.cookies.clear()
+            reused = header_client.get(
+                "/api/session",
+                headers={"Origin": origin, "X-Replica-Session": token},
+            )
+            self.assertEqual(reused.status_code, 200)
+            self.assertEqual(reused.json()["sessionToken"], token)
+
+    def test_live_run_hourly_quota_guard(self):
+        from unittest.mock import patch
+
+        fake_analysis = {
+            "decisions": [],
+            "openQuestions": [],
+            "actions": [
+                {
+                    "title": "Проверить смету",
+                    "assignee": "Кира",
+                    "dueDate": "2026-12-15",
+                    "segmentId": "s1",
+                }
+            ],
+        }
+        env = {
+            "REPLICA_MAX_LIVE_RUNS_PER_HOUR": "2",
+            "REPLICA_CORS_ORIGINS": "https://ift-1.brojs.ru",
+        }
+        with (
+            patch.dict("os.environ", env, clear=False),
+            patch("server.provider.analyze", return_value=fake_analysis),
+        ):
+            client = TestClient(create_app(self.path), base_url="http://localhost")
+            client.get("/api/session")
+            live1 = dict(self.input, mode="live", requestId="live-1")
+            live2 = dict(self.input, mode="live", requestId="live-2")
+            live3 = dict(self.input, mode="live", requestId="live-3")
+
+            r1 = client.post("/api/runs", json=live1)
+            self.assertEqual(r1.status_code, 200, r1.text)
+            r2 = client.post("/api/runs", json=live2)
+            self.assertEqual(r2.status_code, 200, r2.text)
+
+            # Idempotent replay of an earlier live run does not consume quota
+            replay1 = client.post("/api/runs", json=live1)
+            self.assertEqual(replay1.status_code, 200)
+            self.assertEqual(replay1.json()["runId"], r1.json()["runId"])
+
+            # Third distinct live run within the hour hits 429 with CORS headers
+            r3 = client.post(
+                "/api/runs",
+                json=live3,
+                headers={"Origin": "https://ift-1.brojs.ru"},
+            )
+            self.assertEqual(r3.status_code, 429)
+            self.assertEqual(r3.json().get("code"), "live_quota_exceeded")
+            self.assertEqual(
+                r3.headers.get("access-control-allow-origin"), "https://ift-1.brojs.ru"
+            )
+
+            # Manual mode remains available after live quota is exhausted
+            manual = client.post(
+                "/api/runs", json=dict(self.input, mode="manual", requestId="manual-ok")
+            )
+            self.assertEqual(manual.status_code, 200, manual.text)
