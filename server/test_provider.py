@@ -18,7 +18,14 @@ RESULT = {"actions": [ACTION], "decisions": [], "openQuestions": []}
 
 
 class ProviderTests(unittest.TestCase):
-    def run_graph(self, completion=RESULT, status=200, token_status=200, timeout=False):
+    def run_graph(
+        self,
+        completion=RESULT,
+        status=200,
+        token_status=200,
+        timeout=False,
+        segments=SEGMENTS,
+    ):
         calls = []
 
         def send(request):
@@ -46,7 +53,7 @@ class ProviderTests(unittest.TestCase):
             patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
         ):
             result = provider.analyze(
-                SEGMENTS, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
+                segments, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
             )
         return result, calls
 
@@ -62,6 +69,7 @@ class ProviderTests(unittest.TestCase):
                     "title": "Прислать смету",
                     "assignee": "Анна",
                     "dueDate": "2026-12-11",
+                    "quote": ACTION["quote"],
                     "segmentId": "s1",
                 }
             ],
@@ -97,6 +105,56 @@ class ProviderTests(unittest.TestCase):
         )
         self.assertIsNone(result["actions"][0]["assignee"])
         self.assertIsNone(result["actions"][0]["dueDate"])
+
+    def test_separate_proposals_in_one_segment(self):
+        quote = "Олег подготовит макет завтра"
+        text = f"Анна: Я пришлю смету к пятнице. {quote}."
+        second = dict(ACTION, quote=quote, deadlineText="к пятнице")
+        action = self.run_graph(
+            dict(RESULT, actions=[second]), segments=[{"id": "s1", "text": text}]
+        )[0]["actions"][0]
+        self.assertIsNone(action["assignee"])
+        self.assertIsNone(action["dueDate"])
+        self.assertEqual(action["quote"], quote)
+
+    def test_whole_words_only(self):
+        for quote, person, phrase in [
+            ("Аннабель сдаст послезавтра", "Анна", "завтра"),
+            ("Олегов отчёт готов 15 декабря", "Олег", "5 декабря"),
+        ]:
+            with self.subTest(quote=quote):
+                a = dict(ACTION, quote=quote, assignee=person, deadlineText=phrase)
+                result = self.run_graph(
+                    dict(RESULT, actions=[a]), segments=[{"id": "s1", "text": quote}]
+                )[0]
+                self.assertIsNone(result["actions"][0]["assignee"])
+                self.assertIsNone(result["actions"][0]["dueDate"])
+
+    def test_note_evidence_is_preserved(self):
+        source = {"id": "s1", "text": "Решили печатать завтра. Где печатаем?"}
+        note = {
+            "segmentId": "s1",
+            "text": "Печать завтра",
+            "quote": "Решили печатать завтра",
+        }
+        question = {
+            "segmentId": "s1",
+            "text": "Где печатаем?",
+            "quote": "Где печатаем?",
+        }
+        result = self.run_graph(
+            {"actions": [], "decisions": [note], "openQuestions": [question]},
+            segments=[source],
+        )[0]
+        self.assertEqual(result["decisions"], [note])
+        self.assertEqual(result["openQuestions"], [question])
+
+    def test_label_is_not_an_assignee_without_self_commitment(self):
+        a = dict(ACTION, quote="Анна: Олег отправит смету")
+        result = self.run_graph(
+            dict(RESULT, actions=[a]), segments=[{"id": "s1", "text": a["quote"]}]
+        )[0]
+        self.assertIsNone(result["actions"][0]["assignee"])
 
     def test_calendar(self):
         from datetime import date
