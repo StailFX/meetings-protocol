@@ -60,12 +60,16 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    @staticmethod
+    def request_key(value):
+        return value
+
     def receipt(self, db, owner, body, operation):
         fingerprint = hashlib.sha256(encode([operation, body]).encode()).hexdigest()
         row = self.execute(
             db,
             "SELECT fingerprint,result FROM receipts WHERE owner=? AND key=?",
-            (owner, body["requestId"]),
+            (owner, self.request_key(body["requestId"])),
         ).fetchone()
         if row and row[0] != fingerprint:
             raise FlowError(
@@ -74,7 +78,7 @@ class Store:
         return fingerprint, json.loads(row[1]) if row and row[1] else None
 
     def start(self, owner, body, build):
-        key = body["requestId"]
+        key = self.request_key(body["requestId"])
         lease = uid()
         with self.transaction(owner) as db:
             fingerprint, previous = self.receipt(db, owner, body, "start")
@@ -169,7 +173,7 @@ class Store:
             self.execute(
                 db,
                 "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
-                (owner, body["requestId"], fingerprint, encode(result)),
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(result)),
             )
             return result
 

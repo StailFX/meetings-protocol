@@ -72,15 +72,24 @@ def read_batches(db, table, columns):
     postgres = isinstance(db, psycopg.Connection)
     if table in ("tasks", "questions"):
         order = "position" if postgres else "rowid"
+    elif table == "receipts":
+        order = (
+            'owner COLLATE "C", key'
+            if postgres
+            else "owner COLLATE BINARY, key COLLATE BINARY"
+        )
     else:
-        keys = ("owner", "key") if table == "receipts" else ("id",)
         collation = '"C"' if postgres else "BINARY"
-        order = ", ".join(f"{key} COLLATE {collation}" for key in keys)
+        order = f"id COLLATE {collation}"
     # A server-side cursor keeps large PostgreSQL tables off the client's heap.
     cursor = db.cursor(name="domain_scan") if postgres else db.cursor()
     with closing(cursor):
         cursor.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY {order}")
         while batch := cursor.fetchmany(128):
+            if postgres and table == "receipts":
+                batch = [
+                    (owner, key.decode("utf-8"), *rest) for owner, key, *rest in batch
+                ]
             yield batch
 
 
@@ -112,7 +121,13 @@ def migrate(direction, sqlite_path, dsn):
             count = 0
             with closing(target.cursor()) as writer:
                 for batch in read_batches(source, table, columns):
-                    writer.executemany(insert, batch)
+                    rows = batch
+                    if to_pg and table == "receipts":
+                        rows = [
+                            (owner, key.encode("utf-8"), *rest)
+                            for owner, key, *rest in batch
+                        ]
+                    writer.executemany(insert, rows)
                     update_digest(original, batch)
                     count += len(batch)
             for batch in read_batches(target, table, columns):

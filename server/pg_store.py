@@ -24,7 +24,7 @@ class PostgresStore(Store):
                         id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS receipts (
-                        owner TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                        owner TEXT NOT NULL, key BYTEA NOT NULL, fingerprint TEXT NOT NULL,
                         result TEXT, lease TEXT, expires DOUBLE PRECISION, PRIMARY KEY (owner, key)
                     );
                     CREATE TABLE IF NOT EXISTS tasks (
@@ -52,6 +52,11 @@ class PostgresStore(Store):
             db.close()
             raise
         return db
+
+    @staticmethod
+    def request_key(value):
+        # PostgreSQL text rejects NUL, which SQLite can store in request IDs.
+        return value.encode("utf-8")
 
     @staticmethod
     def execute(db, statement, params):
