@@ -14,46 +14,95 @@ class FlowTest(unittest.TestCase):
         self.path = Path(directory.name) / "flow.db"
         self.client = TestClient(create_app(self.path), base_url="http://localhost")
         self.client.get("/api/session")
-        self.input = dict(requestId="start", transcript="Кира подготовит смету.\nОбновить макет.",
-                          participants=["Кира"], mode="manual", meetingDate="2026-12-11",
-                          timeZone="Europe/Moscow")
+        self.input = dict(
+            requestId="start",
+            transcript="Кира подготовит смету.\nОбновить макет.",
+            participants=["Кира"],
+            mode="manual",
+            meetingDate="2026-12-11",
+            timeZone="Europe/Moscow",
+        )
         self.run = self.client.post("/api/runs", json=self.input).json()
         self.url = "/api/runs/" + self.run["runId"]
-        self.answer = dict(actionId=self.run["actions"][0]["id"], requestId="answer", expectedRevision=1,
-                           title="Подготовить смету", assignee="Кира", dueDate="2026-12-15")
+        self.answer = dict(
+            actionId=self.run["actions"][0]["id"],
+            requestId="answer",
+            expectedRevision=1,
+            title="Подготовить смету",
+            assignee="Кира",
+            dueDate="2026-12-15",
+        )
 
     def test_reload_publish_receipt_and_isolation(self):
-        self.assertEqual(self.run, self.client.post("/api/runs", json=self.input).json())
-        edited = self.client.post(self.url+"/answer", json=self.answer)
+        self.assertEqual(
+            self.run, self.client.post("/api/runs", json=self.input).json()
+        )
+        edited = self.client.post(self.url + "/answer", json=self.answer)
         self.assertEqual(edited.status_code, 200, edited.text)
         self.assertEqual(edited.json()["revision"], 2)
         restarted = TestClient(create_app(self.path), base_url="http://localhost")
         restarted.cookies.update(self.client.cookies)
         self.assertEqual(restarted.get(self.url).json(), edited.json())
-        self.assertEqual(restarted.post(self.url+"/answer",json=self.answer).json(), edited.json())
-        publish = dict(requestId="publish", expectedRevision=2, proposalIds=[self.answer["actionId"]])
+        self.assertEqual(
+            restarted.post(self.url + "/answer", json=self.answer).json(), edited.json()
+        )
+        publish = dict(
+            requestId="publish",
+            expectedRevision=2,
+            proposalIds=[self.answer["actionId"]],
+        )
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            responses = list(pool.map(lambda _: restarted.post(self.url+"/publish", json=publish), range(2)))
-        self.assertEqual([x.status_code for x in responses], [200,200])
+            responses = list(
+                pool.map(
+                    lambda _: restarted.post(self.url + "/publish", json=publish),
+                    range(2),
+                )
+            )
+        self.assertEqual([x.status_code for x in responses], [200, 200])
         self.assertEqual(responses[0].json(), responses[1].json())
         tasks = restarted.get("/api/tasks").json()["tasks"]
-        self.assertEqual(len(tasks),1)
-        self.assertEqual(tasks[0]["quote"],self.input["transcript"].splitlines()[0])
-        self.assertEqual(tasks[0]["assignmentState"],"pending")
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["quote"], self.input["transcript"].splitlines()[0])
+        self.assertEqual(tasks[0]["assignmentState"], "pending")
         self.assertIsNone(restarted.get(self.url).json()["actions"][1]["taskId"])
         outsider = TestClient(create_app(self.path), base_url="http://localhost")
         outsider.get("/api/session")
-        self.assertEqual(outsider.get(self.url).status_code,404)
-        self.assertEqual(outsider.get("/api/tasks").json()["tasks"],[])
+        self.assertEqual(outsider.get(self.url).status_code, 404)
+        self.assertEqual(outsider.get("/api/tasks").json()["tasks"], [])
 
     def test_stale_partial_and_invalid(self):
-        self.assertEqual(self.client.post(self.url+"/answer",json=dict(self.answer,expectedRevision=0)).status_code,409)
-        self.assertEqual(self.client.post(self.url+"/answer",json=dict(self.answer,assignee="Чужой")).status_code,422)
-        self.assertEqual(self.client.post(self.url+"/answer",json=dict(self.answer,dueDate="2026-02-31")).status_code,422)
-        missing = dict(requestId="multi",expectedRevision=1,proposalIds=[a["id"] for a in self.run["actions"]])
-        self.assertEqual(self.client.post(self.url+"/publish",json=missing).status_code,422)
-        self.assertEqual(self.client.get("/api/tasks").json()["tasks"],[])
-        edit=self.client.post(self.url+"/answer",json=dict(self.answer,dueDate=None))
-        self.assertEqual(edit.status_code,200)
-        self.assertEqual(edit.json()["actions"][0]["origins"]["assignee"],"manual")
-        self.assertEqual(self.client.post(self.url+"/answer",json=self.answer).status_code,409)
+        self.assertEqual(
+            self.client.post(
+                self.url + "/answer", json=dict(self.answer, expectedRevision=0)
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                self.url + "/answer", json=dict(self.answer, assignee="Чужой")
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                self.url + "/answer", json=dict(self.answer, dueDate="2026-02-31")
+            ).status_code,
+            422,
+        )
+        missing = dict(
+            requestId="multi",
+            expectedRevision=1,
+            proposalIds=[a["id"] for a in self.run["actions"]],
+        )
+        self.assertEqual(
+            self.client.post(self.url + "/publish", json=missing).status_code, 422
+        )
+        self.assertEqual(self.client.get("/api/tasks").json()["tasks"], [])
+        edit = self.client.post(
+            self.url + "/answer", json=dict(self.answer, dueDate=None)
+        )
+        self.assertEqual(edit.status_code, 200)
+        self.assertEqual(edit.json()["actions"][0]["origins"]["assignee"], "manual")
+        self.assertEqual(
+            self.client.post(self.url + "/answer", json=self.answer).status_code, 409
+        )

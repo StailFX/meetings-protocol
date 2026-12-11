@@ -1,4 +1,5 @@
 """Loopback HTTP boundary for the single-browser meeting protocol pilot."""
+
 import hashlib
 import os
 import re
@@ -18,8 +19,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .store import FlowError, Store, phase, uid
 
 
-Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)]
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
+Text = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)
+]
+Name = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)
+]
 COOKIE = "replica_f2_session"
 
 
@@ -29,11 +34,13 @@ class Command(BaseModel):
 
 
 class Start(Command):
-    transcript: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60000)]
+    transcript: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60000)
+    ]
     meetingDate: str
     timeZone: Name
-    participants: list[Name] = Field(max_length=100)
-    mode: Literal["live","manual"]
+    participants: list[Name] = Field(min_length=1, max_length=100)
+    mode: Literal["live", "manual"]
 
     @field_validator("meetingDate")
     @classmethod
@@ -45,13 +52,13 @@ class Start(Command):
     def validate_zone(cls, value):
         try:
             ZoneInfo(value)
-        except (ValueError,ZoneInfoNotFoundError):
+        except (ValueError, ZoneInfoNotFoundError):
             raise ValueError("Неизвестный часовой пояс.") from None
         return value
 
 
 class Revision(Command):
-    expectedRevision: int = Field(strict=True,ge=0)
+    expectedRevision: int = Field(strict=True, ge=0)
 
 
 class Answer(Revision):
@@ -67,7 +74,7 @@ class Answer(Revision):
 
 
 class Publish(Revision):
-    proposalIds: list[Name] = Field(min_length=1,max_length=500)
+    proposalIds: list[Name] = Field(min_length=1, max_length=500)
 
     @field_validator("proposalIds")
     @classmethod
@@ -78,105 +85,179 @@ class Publish(Revision):
 
 
 def iso_date(value):
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",value):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         raise ValueError("Требуется календарная дата ГГГГ-ММ-ДД.")
     return date.fromisoformat(value).isoformat()
 
 
 def owner(request: Request):
-    token = request.cookies.get(COOKIE,"")
-    if not re.fullmatch(r"[0-9a-f]{64}",token):
-        raise FlowError(401,"Откройте сеанс редактора.")
+    token = request.cookies.get(COOKIE, "")
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise FlowError(401, "Откройте сеанс редактора.")
     return hashlib.sha256(token.encode()).hexdigest()
 
 
 def build_run(body):
     lines = [line.strip() for line in body["transcript"].splitlines() if line.strip()]
-    if not lines or len(lines)>500 or any(len(line)>3000 for line in lines):
-        raise FlowError(422,"Укажите от 1 до 500 реплик, до 3000 символов в каждой.")
+    if not lines or len(lines) > 500 or any(len(line) > 3000 for line in lines):
+        raise FlowError(422, "Укажите от 1 до 500 реплик, до 3000 символов в каждой.")
     people = list(dict.fromkeys(body["participants"]))
     segments = []
-    for index,line in enumerate(lines,1):
-        speaker,delimiter,_ = line.partition(":")
-        segments.append({"id":f"s{index}","text":line,"speaker":speaker if delimiter and speaker in people else None})
-    if body["mode"]=="live":
+    for index, line in enumerate(lines, 1):
+        speaker, delimiter, _ = line.partition(":")
+        segments.append(
+            {
+                "id": f"s{index}",
+                "text": line,
+                "speaker": speaker if delimiter and speaker in people else None,
+            }
+        )
+    if body["mode"] == "live":
         from .provider import analyze, ProviderError
+
         try:
-            analysis = analyze(segments,body["meetingDate"],body["timeZone"],people)
+            analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
         except ProviderError as exc:
-            raise FlowError(503,str(exc)) from None
+            raise FlowError(503, str(exc)) from None
     else:
-        analysis = {"decisions":[],"openQuestions":[],
-                    "actions":[{"title":s["text"],"assignee":None,"dueDate":None,"segmentId":s["id"]} for s in segments]}
-    quotes = {s["id"]:s["text"] for s in segments}
-    actions = [{**a,"id":uid(),"taskId":None,"quote":quotes[a["segmentId"]],
-                "origins":{key:"source" for key in ("title","assignee","dueDate")}} for a in analysis["actions"]]
-    run_id,meeting_id,source_id = uid(),uid(),uid()
-    questions = [{**q,"id":uid(),"status":"open","meetingId":meeting_id,"runId":run_id,
-                  "sourceRevisionId":source_id,"quote":quotes[q["segmentId"]]} for q in analysis["openQuestions"]]
-    return {"runId":run_id,"meetingId":meeting_id,"sourceRevisionId":source_id,
-            "meetingDate":body["meetingDate"],"timeZone":body["timeZone"],"participants":people,
-            "segments":segments,"actions":actions,"decisions":analysis["decisions"],"openQuestions":questions,
-            "revision":1,"stepVersion":1,"phase":phase(actions),"mode":body["mode"]}
+        analysis = {
+            "decisions": [],
+            "openQuestions": [],
+            "actions": [
+                {
+                    "title": s["text"],
+                    "assignee": None,
+                    "dueDate": None,
+                    "segmentId": s["id"],
+                }
+                for s in segments
+            ],
+        }
+    quotes = {s["id"]: s["text"] for s in segments}
+    actions = [
+        {
+            **a,
+            "id": uid(),
+            "taskId": None,
+            "quote": a.get("quote", quotes[a["segmentId"]]),
+            "origins": {key: "source" for key in ("title", "assignee", "dueDate")},
+        }
+        for a in analysis["actions"]
+    ]
+    run_id, meeting_id, source_id = uid(), uid(), uid()
+    questions = [
+        {
+            **q,
+            "id": uid(),
+            "status": "open",
+            "meetingId": meeting_id,
+            "runId": run_id,
+            "sourceRevisionId": source_id,
+            "quote": q.get("quote", quotes[q["segmentId"]]),
+        }
+        for q in analysis["openQuestions"]
+    ]
+    return {
+        "runId": run_id,
+        "meetingId": meeting_id,
+        "sourceRevisionId": source_id,
+        "meetingDate": body["meetingDate"],
+        "timeZone": body["timeZone"],
+        "participants": people,
+        "segments": segments,
+        "actions": actions,
+        "decisions": analysis["decisions"],
+        "openQuestions": questions,
+        "revision": 1,
+        "stepVersion": 1,
+        "phase": phase(actions),
+        "mode": body["mode"],
+    }
 
 
 def create_app(path=None):
-    store = Store(path or os.environ.get("REPLICA_DB") or Path.home()/".local/share/replica-f2/flow.sqlite3")
-    app = FastAPI(docs_url=None,redoc_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost","127.0.0.1","[::1]"])
+    store = Store(
+        path
+        or os.environ.get("REPLICA_DB")
+        or Path.home() / ".local/share/replica-f2/flow.sqlite3"
+    )
+    app = FastAPI(docs_url=None, redoc_url=None)
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"]
+    )
 
     @app.middleware("http")
     async def local_pilot(request, call_next):
-        if request.method=="POST":
+        if request.method == "POST":
             origin = request.headers.get("origin")
-            if origin and urlparse(origin).hostname not in ("127.0.0.1","localhost","::1"):
-                return JSONResponse({"detail":"Недопустимый источник запроса."},status_code=403)
-            if request.headers.get("content-type","").split(";")[0]!="application/json":
-                return JSONResponse({"detail":"Ожидается JSON."},status_code=415)
+            if origin and urlparse(origin).hostname not in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            ):
+                return JSONResponse(
+                    {"detail": "Недопустимый источник запроса."}, status_code=403
+                )
+            if (
+                request.headers.get("content-type", "").split(";")[0]
+                != "application/json"
+            ):
+                return JSONResponse({"detail": "Ожидается JSON."}, status_code=415)
         response = await call_next(request)
-        response.headers["Cache-Control"]="no-store"
+        response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.exception_handler(FlowError)
     async def flow_error(request, exc):
-        return JSONResponse({"detail":str(exc)},status_code=exc.status)
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        return JSONResponse({"detail":"Проверьте поля запроса, формат даты и часовой пояс."},status_code=422)
+        return JSONResponse(
+            {"detail": "Проверьте поля запроса, формат даты и часовой пояс."},
+            status_code=422,
+        )
 
     @app.get("/api/health")
     def health():
-        return {"ok":True}
+        return {"ok": True}
 
     @app.get("/api/session")
     def session(request: Request, response: Response):
-        if not re.fullmatch(r"[0-9a-f]{64}",request.cookies.get(COOKIE,"")):
-            response.set_cookie(COOKIE,secrets.token_hex(32),httponly=True,samesite="strict",path="/api",max_age=2592000)
-        return {"ok":True}
+        if not re.fullmatch(r"[0-9a-f]{64}", request.cookies.get(COOKIE, "")):
+            response.set_cookie(
+                COOKIE,
+                secrets.token_hex(32),
+                httponly=True,
+                samesite="strict",
+                path="/api",
+                max_age=2592000,
+            )
+        return {"ok": True}
 
     @app.post("/api/runs")
     def start(command: Start, user=Depends(owner)):
         body = command.model_dump()
-        return store.start(user,body,lambda:build_run(body))
+        return store.start(user, body, lambda: build_run(body))
 
     @app.get("/api/runs/{run_id}")
-    def status(run_id:str,user=Depends(owner)):
-        return store.get(user,run_id)
+    def status(run_id: str, user=Depends(owner)):
+        return store.get(user, run_id)
 
     @app.post("/api/runs/{run_id}/answer")
-    def answer(run_id:str,command:Answer,user=Depends(owner)):
-        return store.change(user,run_id,command.model_dump())
+    def answer(run_id: str, command: Answer, user=Depends(owner)):
+        return store.change(user, run_id, command.model_dump())
 
     @app.post("/api/runs/{run_id}/publish")
-    def publish(run_id:str,command:Publish,user=Depends(owner)):
-        return store.change(user,run_id,command.model_dump(),publish=True)
+    def publish(run_id: str, command: Publish, user=Depends(owner)):
+        return store.change(user, run_id, command.model_dump(), publish=True)
 
     @app.get("/api/tasks")
     def tasks(user=Depends(owner)):
-        return {"tasks":store.list_items(user,"tasks")}
+        return {"tasks": store.list_items(user, "tasks")}
 
     @app.get("/api/questions")
     def questions(user=Depends(owner)):
-        return {"questions":store.list_items(user,"questions")}
+        return {"questions": store.list_items(user, "questions")}
+
     return app
