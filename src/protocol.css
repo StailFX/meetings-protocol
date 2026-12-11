@@ -1,0 +1,30 @@
+.replica-protocol {
+  background: #f6f7f1;
+  color: #172e29;
+  font: 1rem/1.5 Inter, system-ui, sans-serif;
+  padding: clamp(14px, 3vw, 42px);
+}
+.replica-protocol *, .replica-protocol { box-sizing: border-box; }
+.replica-protocol .protocol-page { max-width: 1160px; margin: auto; }
+.replica-protocol .protocol-intro { padding: clamp(20px, 3vw, 38px); border-radius: 15px; background: #103f36; color: white; }
+.replica-protocol .protocol-intro p { margin: 0; }
+.replica-protocol h1 { margin: 5px 0; font-size: clamp(1.9rem, 3vw, 2.8rem); line-height: 1.15; }
+.replica-protocol h2 { font-size: 1.25rem; margin: 1.1rem 0 .55rem; }
+.replica-protocol h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.replica-protocol .protocol-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px; }
+.replica-protocol article, .replica-protocol .protocol-note { background: white; border: 1px solid #d5dfd4; border-radius: 15px; padding: 18px; margin-bottom: 12px; }
+.replica-protocol article header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .55rem; }
+.replica-protocol .protocol-state { border-radius: 1rem; padding: .12rem .65rem; font-size: .79rem; background: #fff0cd; color: #64420b; }
+.replica-protocol .protocol-state[data-ready="true"] { background: #d8f6a2; color: #173c2b; }
+.replica-protocol .protocol-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; margin: 1rem 0; }
+.replica-protocol .protocol-title { grid-column: 1 / -1; }
+.replica-protocol label, .replica-protocol small { display: block; }
+.replica-protocol small { color: #526961; margin-top: .2rem; }
+.replica-protocol input, .replica-protocol select { width: 100%; min-width: 0; color: inherit; background: white; font: inherit; padding: .45rem .6rem; border: 1px solid #899b92; border-radius: 6px; }
+.replica-protocol summary { color: #145144; cursor: pointer; }
+.replica-protocol :focus-visible { outline: 2px solid #246652; outline-offset: 2px; }
+.replica-protocol blockquote { margin: .5rem 0; padding-left: 1rem; border-left: 3px solid #a9bdaf; }
+.replica-protocol .protocol-note > p { margin-top: 0; }
+@media (max-width: 700px) {
+  .replica-protocol .protocol-layout, .replica-protocol .protocol-fields { grid-template-columns: 1fr; gap: .6rem; }
+}
