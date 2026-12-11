@@ -1,0 +1,6 @@
+fastapi==0.135.1
+uvicorn==0.42.0
+httpx==0.28.1
+pydantic==2.12.5
+langgraph==1.2.20
+python-dotenv>=1.0,<2
