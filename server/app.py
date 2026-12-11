@@ -176,11 +176,19 @@ def build_run(body):
 
 
 def create_app(path=None):
-    store = Store(
-        path
-        or os.environ.get("REPLICA_DB")
-        or Path.home() / ".local/share/replica-f2/flow.sqlite3"
-    )
+    dsn = os.environ.get("REPLICA_DATABASE_URL")
+    if path is None and dsn is not None:
+        from .pg_store import PostgresStore
+
+        if not dsn.strip():
+            raise ValueError("REPLICA_DATABASE_URL is empty")
+        store = PostgresStore(dsn)
+    else:
+        store = Store(
+            path
+            or os.environ.get("REPLICA_DB")
+            or Path.home() / ".local/share/replica-f2/flow.sqlite3"
+        )
     app = FastAPI(docs_url=None, redoc_url=None)
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"]
