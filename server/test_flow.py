@@ -137,3 +137,49 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(
             self.client.post("/api/runs", json=command).json(), initial.json()
         )
+
+    def test_external_https_host_origin_and_secure_cookie(self):
+        from unittest.mock import patch
+
+        with patch.dict(
+            "os.environ",
+            {
+                "REPLICA_ALLOWED_HOSTS": "replica.readmepls.ru",
+                "REPLICA_SECURE_COOKIES": "1",
+            },
+            clear=False,
+        ):
+            client = TestClient(
+                create_app(self.path), base_url="https://replica.readmepls.ru"
+            )
+            sess = client.get("/api/session")
+            self.assertEqual(sess.status_code, 200)
+            self.assertIn("Secure", sess.headers.get("set-cookie", ""))
+
+            bad_scheme = client.post(
+                "/api/runs",
+                json=dict(self.input, requestId="bad-scheme"),
+                headers={"Origin": "http://replica.readmepls.ru"},
+            )
+            self.assertEqual(bad_scheme.status_code, 403)
+
+            bad_origin = client.post(
+                "/api/runs",
+                json=dict(self.input, requestId="bad-origin"),
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(bad_origin.status_code, 403)
+
+            ok = client.post(
+                "/api/runs",
+                json=dict(self.input, requestId="https-ok"),
+                headers={"Origin": "https://replica.readmepls.ru"},
+            )
+            self.assertEqual(ok.status_code, 200, ok.text)
+
+            bad_host = TestClient(create_app(self.path), base_url="https://evil.example")
+            self.assertEqual(bad_host.get("/api/health").status_code, 400)
+
+        with patch.dict("os.environ", {"REPLICA_ALLOWED_HOSTS": "*"}, clear=False):
+            with self.assertRaises(ValueError):
+                create_app(self.path)

@@ -175,6 +175,21 @@ def build_run(body):
     }
 
 
+def _allowed_hosts():
+    hosts = ["localhost", "127.0.0.1", "[::1]"]
+    extra = []
+    raw = os.environ.get("REPLICA_ALLOWED_HOSTS", "")
+    for item in raw.split(","):
+        host = item.strip().lower()
+        if not host:
+            continue
+        if "*" in host or not re.fullmatch(r"[a-z0-9.-]+", host):
+            raise ValueError(f"Invalid REPLICA_ALLOWED_HOSTS entry: {host!r}")
+        if host not in hosts and host not in extra:
+            extra.append(host)
+    return hosts + extra, set(extra)
+
+
 def create_app(path=None):
     dsn = os.environ.get("REPLICA_DATABASE_URL")
     if path is None and dsn is not None:
@@ -189,23 +204,32 @@ def create_app(path=None):
             or os.environ.get("REPLICA_DB")
             or Path.home() / ".local/share/replica-f2/flow.sqlite3"
         )
-    app = FastAPI(docs_url=None, redoc_url=None)
-    app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"]
+    allowed_hosts, external_hosts = _allowed_hosts()
+    secure_cookies = os.environ.get("REPLICA_SECURE_COOKIES", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
     )
+    app = FastAPI(docs_url=None, redoc_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     @app.middleware("http")
     async def local_pilot(request, call_next):
         if request.method == "POST":
             origin = request.headers.get("origin")
-            if origin and urlparse(origin).hostname not in (
-                "127.0.0.1",
-                "localhost",
-                "::1",
-            ):
-                return JSONResponse(
-                    {"detail": "Недопустимый источник запроса."}, status_code=403
+            if origin:
+                parsed = urlparse(origin)
+                host = (parsed.hostname or "").lower()
+                is_loopback = host in ("127.0.0.1", "localhost", "::1")
+                is_allowed_external = (
+                    parsed.scheme == "https"
+                    and parsed.port is None
+                    and host in external_hosts
                 )
+                if not (is_loopback or is_allowed_external):
+                    return JSONResponse(
+                        {"detail": "Недопустимый источник запроса."}, status_code=403
+                    )
             if (
                 request.headers.get("content-type", "").split(";")[0]
                 != "application/json"
@@ -240,6 +264,7 @@ def create_app(path=None):
                 COOKIE,
                 secrets.token_hex(32),
                 httponly=True,
+                secure=secure_cookies,
                 samesite="strict",
                 path="/api",
                 max_age=2592000,
