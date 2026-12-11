@@ -8,6 +8,8 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from uuid import uuid4
 
+from .workflow import drive_review, review_state, setup_checkpoints
+
 
 class FlowError(Exception):
     def __init__(self, status, message):
@@ -40,9 +42,12 @@ class Store:
                 CREATE TABLE IF NOT EXISTS publications(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     owner TEXT NOT NULL, snapshot TEXT NOT NULL);
             """)
+            setup_checkpoints(db)
 
     def connect(self):
-        return sqlite3.connect(self.path, isolation_level=None, timeout=10)
+        return sqlite3.connect(
+            self.path, isolation_level=None, timeout=10, check_same_thread=False
+        )
 
     @contextmanager
     def transaction(self):
@@ -90,6 +95,7 @@ class Store:
                 )
                 if not updated.rowcount:
                     raise FlowError(409, "Разбор продолжен другим запросом.")
+                drive_review(db, run)
                 db.execute(
                     "INSERT INTO runs VALUES(?,?,?)", (run["runId"], owner, encode(run))
                 )
@@ -124,14 +130,25 @@ class Store:
                 return previous
             if run["revision"] != body["expectedRevision"]:
                 raise FlowError(409, "Черновик изменился. Откройте актуальную версию.")
+            if run["phase"] == "published":
+                raise FlowError(409, "Все поручения уже опубликованы.")
+
+            def apply_command(command):
+                payload = command["body"]
+                if command["publish"]:
+                    self.publish(db, owner, run, payload["proposalIds"])
+                else:
+                    self.edit(run, payload)
+                run["revision"] += 1
+                run["stepVersion"] = run["revision"]
+                run["phase"] = phase(run["actions"])
+                return review_state(run)
+
+            drive_review(db, run, {"publish": publish, "body": body}, apply_command)
+            result = run
             if publish:
-                ids = self.publish(db, owner, run, body["proposalIds"])
-            else:
-                self.edit(run, body)
-            run["revision"] += 1
-            run["stepVersion"] = run["revision"]
-            run["phase"] = phase(run["actions"])
-            result = {"taskIds": ids, "run": run} if publish else run
+                ids = {action["id"]: action["taskId"] for action in run["actions"]}
+                result = {"taskIds": [ids[i] for i in body["proposalIds"]], "run": run}
             db.execute("UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
