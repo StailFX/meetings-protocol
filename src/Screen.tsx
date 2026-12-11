@@ -21,6 +21,13 @@ function origin(value: string, initial: string | null) {
   return value === initial ? 'Из реплики' : 'Введено редактором'
 }
 
+function clarificationFor(assignee: string, dueDate: string, original?: string) {
+  if (!assignee && !dueDate) return original ?? 'Кто возьмёт это поручение и к какому сроку?'
+  if (!assignee) return 'Кто возьмёт это поручение?'
+  if (!dueDate) return 'К какому сроку нужно выполнить поручение?'
+  return null
+}
+
 function ActionEditor({ proposal }: { proposal: Proposal }) {
   const id = useId()
   const [title, setTitle] = useState(proposal.title)
@@ -29,13 +36,15 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
   const ready = Boolean(title.trim() && assignee && dueDate)
   const clarification = clarifications.find(item => item.actionId === proposal.id)
 
+  const question = clarificationFor(assignee, dueDate, clarification?.question)
+
   return (
     <article aria-labelledby={id + '-heading'}>
       <header>
         <h3 id={id + '-heading'}>{title.trim() || 'Поручение без названия'}</h3>
         <span className="protocol-state" data-ready={ready} role="status">{ready ? 'Готово к проверке' : 'Требует уточнения'}</span>
       </header>
-      {clarification && !assignee && !dueDate && <p>{clarification.question}</p>}
+      {question && <p>{question}</p>}
       <div className="protocol-fields">
         <div className="protocol-title">
           <label htmlFor={id + '-title'}>Формулировка</label>
