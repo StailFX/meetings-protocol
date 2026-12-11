@@ -199,7 +199,9 @@ class GigaamClipTests(unittest.TestCase):
         gigaam = Mock()
         with patch.dict(sys.modules, {"torch": torch, "gigaam": gigaam}):
             self.assertIs(gigaam_clip.load_model(self.weights), gigaam.load_model.return_value)
-        gigaam.load_model.assert_called_once_with(str(checkpoint), device="cpu", fp16_encoder=False)
+        gigaam.load_model.assert_called_once_with(
+            str(checkpoint.resolve()), device="cpu", fp16_encoder=False
+        )
 
 
 if __name__ == "__main__":
