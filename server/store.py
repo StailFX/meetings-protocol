@@ -298,8 +298,21 @@ class Store:
             revision_id = segment_id.partition(":")[0] if segment_id and ":" in segment_id else None
             saved = imports.find_revision(self, db, owner, meeting_id, revision_id)
             if saved:
-                same_revision = next((r for r in runs if r["meetingId"] == meeting_id
-                                      and r.get("sourceRevisionId") == saved["sourceRevisionId"]), {})
+                same_revision = next(
+                    (
+                        r
+                        for r in runs
+                        if r["meetingId"] == meeting_id
+                        and (
+                            r.get("sourceRevisionId") == saved["sourceRevisionId"]
+                            or (
+                                saved["sourceRevisionId"] == f"{meeting_id}-r1"
+                                and r.get("sourceRevisionId") == "r1"
+                            )
+                        )
+                    ),
+                    {},
+                )
                 run = dict(saved, meetingId=meeting_id, meetingTitle=saved["title"],
                            runId=same_revision.get("runId"), mode=same_revision.get("mode"),
                            segments=imports.source_segments(saved))
@@ -529,7 +542,7 @@ class Store:
                 "runId": "demo-run-m1",
                 "meetingId": "m1",
                 "meetingTitle": "Планёрка по смете",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m1-r1",
                 "meetingDate": "2026-12-09",
                 "timeZone": "Europe/Moscow",
                 "participants": ["Анна", "Олег"],
@@ -595,7 +608,7 @@ class Store:
                         "meetingId": "m1",
                         "meetingTitle": "Планёрка по смете",
                         "runId": "demo-run-m1",
-                        "sourceRevisionId": "r1",
+                        "sourceRevisionId": "m1-r1",
                         "segmentId": "q1-s",
                         "quote": "какой язык нужен для второй версии?",
                         "revision": 1,
@@ -611,7 +624,7 @@ class Store:
                 "runId": "demo-run-m2",
                 "meetingId": "m2",
                 "meetingTitle": "Согласование договора",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m2-r1",
                 "meetingDate": "2026-12-08",
                 "timeZone": "Europe/Moscow",
                 "participants": ["Анна", "Олег"],
@@ -668,7 +681,7 @@ class Store:
                 "runId": "demo-run-m3",
                 "meetingId": "m3",
                 "meetingTitle": "Подготовка запуска",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m3-r1",
                 "meetingDate": "2026-12-10",
                 "timeZone": "Europe/Moscow",
                 "participants": ["Анна", "Олег"],
@@ -728,7 +741,7 @@ class Store:
                         "meetingId": "m3",
                         "meetingTitle": "Подготовка запуска",
                         "runId": "demo-run-m3",
-                        "sourceRevisionId": "r1",
+                        "sourceRevisionId": "m3-r1",
                         "segmentId": "q2-s",
                         "quote": "Утверждён ли логотип для главной страницы?",
                         "revision": 1,
@@ -747,7 +760,7 @@ class Store:
                 "meetingId": "m1",
                 "meetingTitle": "Планёрка по смете",
                 "runId": "demo-run-m1",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m1-r1",
                 "proposalId": "demo-a1",
                 "title": "Отправить смету",
                 "assignee": "Анна",
@@ -765,7 +778,7 @@ class Store:
                 "meetingId": "m2",
                 "meetingTitle": "Согласование договора",
                 "runId": "demo-run-m2",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m2-r1",
                 "proposalId": "demo-a3",
                 "title": "Проверить договор",
                 "assignee": "Олег",
@@ -783,7 +796,7 @@ class Store:
                 "meetingId": "m3",
                 "meetingTitle": "Подготовка запуска",
                 "runId": "demo-run-m3",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m3-r1",
                 "proposalId": "demo-a5",
                 "title": "Согласовать запуск",
                 "assignee": "Анна",
@@ -801,7 +814,7 @@ class Store:
                 "meetingId": "m3",
                 "meetingTitle": "Подготовка запуска",
                 "runId": "demo-run-m3",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m3-r1",
                 "proposalId": "demo-a6",
                 "title": "Обновить план",
                 "assignee": "Олег",
@@ -819,7 +832,7 @@ class Store:
                 "meetingId": "m2",
                 "meetingTitle": "Согласование договора",
                 "runId": "demo-run-m2",
-                "sourceRevisionId": "r1",
+                "sourceRevisionId": "m2-r1",
                 "proposalId": "demo-a4",
                 "title": "Отправить приложение",
                 "assignee": "Олег",
@@ -879,6 +892,7 @@ class Store:
                 for r in demo_runs:
                     r["runId"] = pfx + r["runId"]
                     r["meetingId"] = pfx + r["meetingId"]
+                    r["sourceRevisionId"] = pfx + r["sourceRevisionId"]
                     for a in r["actions"]:
                         a["id"] = pfx + a["id"]
                         if a["taskId"]:
@@ -887,11 +901,13 @@ class Store:
                         q["id"] = pfx + q["id"]
                         q["meetingId"] = pfx + q["meetingId"]
                         q["runId"] = pfx + q["runId"]
+                        q["sourceRevisionId"] = pfx + q["sourceRevisionId"]
                         q["source"]["meetingId"] = pfx + q["source"]["meetingId"]
                 for t in demo_tasks:
                     t["id"] = pfx + t["id"]
                     t["meetingId"] = pfx + t["meetingId"]
                     t["runId"] = pfx + t["runId"]
+                    t["sourceRevisionId"] = pfx + t["sourceRevisionId"]
                     t["proposalId"] = pfx + t["proposalId"]
                     t["source"]["meetingId"] = pfx + t["source"]["meetingId"]
                 demo_agenda["id"] = pfx + demo_agenda["id"]
@@ -904,6 +920,64 @@ class Store:
                     db,
                     "INSERT INTO runs(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
                     (r["runId"], owner, encode(r)),
+                )
+                timestamp = f"{r['meetingDate']}T09:00:00+00:00"
+                original = "\n".join(seg["text"] for seg in r["segments"])
+                offset = 0
+                transcript_segments = []
+                for ordinal, seg in enumerate(r["segments"]):
+                    raw_text = seg["text"]
+                    utf16_len = len(raw_text.encode("utf-16-le")) // 2
+                    transcript_segments.append(
+                        {
+                            "id": seg["id"],
+                            "ordinal": ordinal,
+                            "rawText": raw_text,
+                            "speakerId": seg.get("speaker"),
+                            "speakerLabel": seg.get("speaker"),
+                            "startMs": None,
+                            "endMs": None,
+                            "sourceStart": offset,
+                            "sourceEnd": offset + utf16_len,
+                        }
+                    )
+                    offset += utf16_len + 1
+                summary = {
+                    "id": r["meetingId"],
+                    "sourceRevisionId": r["sourceRevisionId"],
+                    "title": r["meetingTitle"],
+                    "meetingDate": r["meetingDate"],
+                    "timeZone": r["timeZone"],
+                    "participants": r["participants"],
+                    "createdAt": timestamp,
+                    "updatedAt": timestamp,
+                    "revision": 1,
+                }
+                saved = dict(
+                    summary,
+                    transcript={
+                        "schemaVersion": 1,
+                        "normalizerVersion": 1,
+                        "sourceKind": "text",
+                        "timingOrigin": None,
+                        "original": original,
+                        "words": [],
+                        "segments": transcript_segments,
+                    },
+                )
+                summary["segmentCount"] = len(transcript_segments)
+                self.execute(
+                    db,
+                    "INSERT INTO imported_revisions(id,owner,meeting_id,revision,summary,data) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                    (
+                        r["sourceRevisionId"],
+                        owner,
+                        r["meetingId"],
+                        1,
+                        encode(summary),
+                        encode(saved),
+                    ),
                 )
             for t in demo_tasks:
                 self.execute(

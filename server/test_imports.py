@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from fastapi.testclient import TestClient
+from server import imported_meetings as imports
 from server.app import create_app
 
 
@@ -217,6 +218,59 @@ class Imports(unittest.TestCase):
         )
         source["words"][0]["endMs"] = 2
         self.assertEqual(self.client.post("/api/meetings", json=body).status_code, 422)
+
+    def test_seed_demo_populates_imported_meetings_idempotently(self):
+        self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)
+        self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)
+
+        listed = self.client.get("/api/meetings")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        meetings = listed.json()["meetings"]
+        self.assertEqual(len(meetings), 3)
+        by_id = {m["id"]: m for m in meetings}
+        self.assertEqual(
+            {mid: (m["title"], m["meetingDate"], m["segmentCount"]) for mid, m in by_id.items()},
+            {
+                "m1": ("Планёрка по смете", "2026-12-09", 3),
+                "m2": ("Согласование договора", "2026-12-08", 2),
+                "m3": ("Подготовка запуска", "2026-12-10", 3),
+            },
+        )
+        for m in meetings:
+            self.assertNotIn("transcript", m)
+
+        m1_resp = self.client.get("/api/meetings/m1")
+        self.assertEqual(m1_resp.status_code, 200, m1_resp.text)
+        m1 = m1_resp.json()
+        self.assertEqual(m1["title"], "Планёрка по смете")
+        self.assertEqual(m1["participants"], ["Анна", "Олег"])
+        self.assertEqual(m1["meetingDate"], "2026-12-09")
+        self.assertEqual(len(m1["transcript"]["segments"]), 3)
+        self.assertEqual(
+            [s["id"] for s in m1["transcript"]["segments"]], ["t1-s", "m1-s2", "q1-s"]
+        )
+        imports.Transcript.model_validate(m1["transcript"])
+        self.assertEqual(
+            self.client.get(
+                f"/api/meetings/m1?sourceRevisionId={m1['sourceRevisionId']}"
+            ).json(),
+            m1,
+        )
+
+        source = self.client.get("/api/sources/m1/segments/t1-s")
+        self.assertEqual(source.status_code, 200, source.text)
+        self.assertEqual(source.json()["meeting"]["runId"], "demo-run-m1")
+        self.assertEqual(len(source.json()["linkedTasks"]), 1)
+
+        # A second isolated session can also seed demo meetings without PK conflicts.
+        other = self.session()
+        self.assertEqual(other.post("/api/demo/seed", json={}).status_code, 200)
+        other_meetings = other.get("/api/meetings").json()["meetings"]
+        self.assertEqual(len(other_meetings), 3)
+        self.assertEqual(
+            {m["title"] for m in other_meetings},
+            {"Планёрка по смете", "Согласование договора", "Подготовка запуска"},
+        )
 
 
 @unittest.skipUnless(

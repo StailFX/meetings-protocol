@@ -2,10 +2,23 @@
 import type { ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import Screen from './Screen'
-import LiveProtocol, { type ProtocolContext } from './LiveProtocol'
+import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from './LiveProtocol'
+import { api } from './protocolApi'
 import styles from './protocol.css?inline'
 
 export const contractVersion = 1 as const
+
+const standaloneServices: NonNullable<ProtocolContext['services']> = {
+  listMeetings: () => api<{ meetings: ProtocolMeetingItem[] }>('/runs').then((d) => d.meetings ?? []),
+}
+
+function resolveBoardUrl(): string | undefined {
+  if (import.meta.env.VITE_BOARD_URL) return import.meta.env.VITE_BOARD_URL
+  if (typeof window !== 'undefined' && window.location.hostname.toLowerCase() === 'ift-1.brojs.ru') {
+    return '/meetings-board'
+  }
+  return undefined
+}
 
 function ProtocolApp({ context }: { context?: ProtocolContext }) {
   const demo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === '1'
@@ -18,14 +31,21 @@ function ProtocolApp({ context }: { context?: ProtocolContext }) {
           <Screen />
         </>
       ) : (
-        <LiveProtocol boardUrl={import.meta.env.VITE_BOARD_URL} context={context} />
+        <LiveProtocol boardUrl={resolveBoardUrl()} context={context} />
       )}
     </>
   )
 }
 
 function StandaloneProtocol() {
-  return <ProtocolApp context={{ basePath: '/meetings-protocol' }} />
+  return (
+    <ProtocolApp
+      context={{
+        basePath: '/meetings-protocol',
+        services: standaloneServices,
+      }}
+    />
+  )
 }
 
 export default { default: StandaloneProtocol }

@@ -254,7 +254,10 @@ export default function LiveProtocol({
   const board =
     context?.embedded
       ? `${(context.basePath ?? '/').replace(/\/$/, '')}/board`
-      : boardUrl || new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href
+      : boardUrl ||
+        (window.location.hostname.toLowerCase() === 'ift-1.brojs.ru'
+          ? '/meetings-board'
+          : new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href)
 
   if (context?.apiBaseUrl !== undefined) {
     setApiBaseUrl(context.apiBaseUrl)

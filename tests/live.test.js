@@ -271,3 +271,38 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   expect(navigated).toEqual(['/protocols/run1', '/protocols/run2', '/protocols'])
   expect(window.location.search).toBe('')
 })
+
+test('standalone mode loads saved meetings into the picker and honors boardUrl', async () => {
+  const { api } = require('../src/protocolApi')
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs') {
+      return response({
+        meetings: [
+          { id: 'm1', runId: 'demo-run-m1', title: 'Планёрка по смете', meetingDate: '2026-12-09' },
+          { id: 'm2', runId: 'demo-run-m2', title: 'Согласование договора', meetingDate: '2026-12-08' },
+        ],
+      })
+    }
+    if (path === '/api/runs/demo-run-m1') {
+      return response({ ...base, runId: 'demo-run-m1', meetingId: 'm1', meetingTitle: 'Планёрка по смете' })
+    }
+    throw Error(path)
+  })
+  render(
+    React.createElement(LiveProtocol, {
+      boardUrl: '/meetings-board',
+      context: {
+        basePath: '/meetings-protocol',
+        services: {
+          listMeetings: () => api('/runs').then((d) => d.meetings ?? []),
+        },
+      },
+    }),
+  )
+  const picker = await screen.findByLabelText('Сохранённые встречи')
+  expect(screen.getByRole('link', { name: 'Открыть доску' }).getAttribute('href')).toBe('/meetings-board')
+  fireEvent.change(picker, { target: { value: 'demo-run-m1' } })
+  await screen.findByRole('heading', { name: 'Планёрка по смете' })
+  expect(window.location.search).toBe('?runId=demo-run-m1')
+})
