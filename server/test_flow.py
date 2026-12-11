@@ -1,4 +1,5 @@
 import concurrent.futures
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -105,4 +106,34 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(edit.json()["actions"][0]["origins"]["assignee"], "manual")
         self.assertEqual(
             self.client.post(self.url + "/answer", json=self.answer).status_code, 409
+        )
+
+    def test_in_progress_start_can_be_replayed_after_acknowledgement(self):
+        from unittest.mock import patch
+        from server.app import build_run
+
+        entered, release = threading.Event(), threading.Event()
+        command = dict(self.input, requestId="slow-start")
+
+        def delayed(body):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test timed out waiting for release")
+            return build_run(body)
+
+        with (
+            patch("server.app.build_run", side_effect=delayed),
+            concurrent.futures.ThreadPoolExecutor(1) as pool,
+        ):
+            first = pool.submit(self.client.post, "/api/runs", json=command)
+            try:
+                self.assertTrue(entered.wait(5))
+                retry = self.client.post("/api/runs", json=command)
+                self.assertEqual(retry.status_code, 425)
+            finally:
+                release.set()
+            initial = first.result()
+        self.assertEqual(initial.status_code, 200)
+        self.assertEqual(
+            self.client.post("/api/runs", json=command).json(), initial.json()
         )

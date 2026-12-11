@@ -80,7 +80,7 @@ class Store:
                 "SELECT expires FROM receipts WHERE owner=? AND key=?", (owner, key)
             ).fetchone()
             if row and row[0] > now:
-                raise FlowError(409, "Этот разбор уже выполняется.")
+                raise FlowError(425, "Этот разбор уже выполняется.")
             db.execute(
                 "INSERT OR REPLACE INTO receipts VALUES(?,?,?,NULL,?,?)",
                 (owner, key, fingerprint, lease, now + 180),
