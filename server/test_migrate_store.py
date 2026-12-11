@@ -45,7 +45,7 @@ class MigrationTests(unittest.TestCase):
         from server.pg_store import PostgresStore
 
         owner = "manager"
-        body = {"requestId": "start"}
+        body = {"requestId": "start\x00continued"}
         run = build_run(
             {
                 "transcript": "Подготовить макет.\nСобрать отзывы.",
@@ -72,7 +72,7 @@ class MigrationTests(unittest.TestCase):
         }
         self.store.change(owner, rid, answer)
         publish = {
-            "requestId": "publish",
+            "requestId": "publish\x00continued",
             "expectedRevision": 2,
             "proposalIds": [first],
         }

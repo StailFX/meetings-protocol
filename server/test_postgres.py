@@ -232,12 +232,14 @@ class PostgresTests(unittest.TestCase):
             )
             postgres.get("/api/session")
             sqlite.cookies.update(postgres.cookies)
-            started = postgres.post("/api/runs", json=dict(MEETING, requestId="start"))
+            body = {**MEETING, "requestId": "start\x00continued"}
+            started = postgres.post("/api/runs", json=body)
             self.assertEqual(started.status_code, 200, started.text)
             url = "/api/runs/" + started.json()["runId"]
             restarted = TestClient(create_app(), base_url="http://localhost")
             restarted.cookies.update(postgres.cookies)
             self.assertEqual(restarted.get(url).json(), started.json())
+            self.assertEqual(restarted.post("/api/runs", json=body).json(), started.json())
             self.assertEqual(sqlite.get(url).status_code, 404)
 
     def test_explicit_empty_postgres_config_rejects_sqlite_fallback(self):
