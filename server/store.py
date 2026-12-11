@@ -12,9 +12,10 @@ from .workflow import drive_review, review_state, setup_checkpoints
 
 
 class FlowError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def uid():

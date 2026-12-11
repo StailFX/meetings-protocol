@@ -118,7 +118,7 @@ def build_run(body):
         try:
             analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
         except ProviderError as exc:
-            raise FlowError(503, str(exc)) from None
+            raise FlowError(503, str(exc), code="provider_failed") from None
     else:
         analysis = {
             "decisions": [],
@@ -209,7 +209,10 @@ def create_app(path=None):
 
     @app.exception_handler(FlowError)
     async def flow_error(request, exc):
-        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+        payload = {"detail": str(exc)}
+        if exc.code:
+            payload["code"] = exc.code
+        return JSONResponse(payload, status_code=exc.status)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
