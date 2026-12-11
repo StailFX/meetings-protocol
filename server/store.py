@@ -8,7 +8,7 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from uuid import uuid4
 
-from .workflow import drive_review, review_state, setup_checkpoints
+from .workflow import TransactionSaver, drive_review, review_state, setup_checkpoints
 
 
 class FlowError(Exception):
@@ -27,6 +27,10 @@ def encode(value):
 
 
 class Store:
+    execute = staticmethod(sqlite3.Connection.execute)
+    saver = TransactionSaver
+    list_order = "rowid"
+
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -51,15 +55,15 @@ class Store:
         )
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, owner):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    @staticmethod
-    def receipt(db, owner, body, operation):
+    def receipt(self, db, owner, body, operation):
         fingerprint = hashlib.sha256(encode([operation, body]).encode()).hexdigest()
-        row = db.execute(
+        row = self.execute(
+            db,
             "SELECT fingerprint,result FROM receipts WHERE owner=? AND key=?",
             (owner, body["requestId"]),
         ).fetchone()
@@ -72,47 +76,52 @@ class Store:
     def start(self, owner, body, build):
         key = body["requestId"]
         lease = uid()
-        with self.transaction() as db:
+        with self.transaction(owner) as db:
             fingerprint, previous = self.receipt(db, owner, body, "start")
             if previous:
-                return self.get(owner, previous["runId"])
+                return self.read_run(db, owner, previous["runId"])
             now = time.time()
-            row = db.execute(
-                "SELECT expires FROM receipts WHERE owner=? AND key=?", (owner, key)
+            row = self.execute(
+                db, "SELECT expires FROM receipts WHERE owner=? AND key=?", (owner, key)
             ).fetchone()
             if row and row[0] > now:
                 raise FlowError(425, "Этот разбор уже выполняется.")
-            db.execute(
-                "INSERT OR REPLACE INTO receipts VALUES(?,?,?,NULL,?,?)",
+            self.execute(
+                db,
+                "INSERT INTO receipts(owner,key,fingerprint,result,lease,expires) VALUES(?,?,?,NULL,?,?) "
+                "ON CONFLICT(owner,key) DO UPDATE SET lease=excluded.lease, expires=excluded.expires",
                 (owner, key, fingerprint, lease, now + 180),
             )
         try:
             run = build()
-            with self.transaction() as db:
-                updated = db.execute(
+            with self.transaction(owner) as db:
+                updated = self.execute(
+                    db,
                     "UPDATE receipts SET result=?,lease=NULL,expires=NULL "
                     "WHERE owner=? AND key=? AND lease=?",
                     (encode({"runId": run["runId"]}), owner, key, lease),
                 )
                 if not updated.rowcount:
                     raise FlowError(409, "Разбор продолжен другим запросом.")
-                drive_review(db, run)
-                db.execute(
-                    "INSERT INTO runs VALUES(?,?,?)", (run["runId"], owner, encode(run))
+                drive_review(self.saver(db), run)
+                self.execute(
+                    db,
+                    "INSERT INTO runs VALUES(?,?,?)",
+                    (run["runId"], owner, encode(run)),
                 )
             return run
         except Exception:
-            with self.transaction() as db:
-                db.execute(
+            with self.transaction(owner) as db:
+                self.execute(
+                    db,
                     "DELETE FROM receipts WHERE owner=? AND key=? AND lease=?",
                     (owner, key, lease),
                 )
             raise
 
-    @staticmethod
-    def read_run(db, owner, run_id):
-        row = db.execute(
-            "SELECT data FROM runs WHERE owner=? AND id=?", (owner, run_id)
+    def read_run(self, db, owner, run_id):
+        row = self.execute(
+            db, "SELECT data FROM runs WHERE owner=? AND id=?", (owner, run_id)
         ).fetchone()
         if not row:
             raise FlowError(404, "Протокол не найден.")
@@ -123,7 +132,7 @@ class Store:
             return self.read_run(db, owner, run_id)
 
     def change(self, owner, run_id, body, publish=False):
-        with self.transaction() as db:
+        with self.transaction(owner) as db:
             run = self.read_run(db, owner, run_id)
             operation = ("publish:" if publish else "answer:") + run_id
             fingerprint, previous = self.receipt(db, owner, body, operation)
@@ -134,10 +143,16 @@ class Store:
             if run["phase"] == "published":
                 raise FlowError(409, "Все поручения уже опубликованы.")
 
+            saver = self.saver(db)
+
             def apply_command(command):
                 payload = command["body"]
                 if command["publish"]:
-                    self.publish(db, owner, run, payload["proposalIds"])
+                    # LangGraph may checkpoint on its executor thread while
+                    # this node runs. A saver pipeline needs exclusive access
+                    # to our shared transaction for its entire batch.
+                    with saver.lock:
+                        self.publish(db, owner, run, payload["proposalIds"])
                 else:
                     self.edit(run, payload)
                 run["revision"] += 1
@@ -145,13 +160,14 @@ class Store:
                 run["phase"] = phase(run["actions"])
                 return review_state(run)
 
-            drive_review(db, run, {"publish": publish, "body": body}, apply_command)
+            drive_review(saver, run, {"publish": publish, "body": body}, apply_command)
             result = run
             if publish:
                 ids = {action["id"]: action["taskId"] for action in run["actions"]}
                 result = {"taskIds": [ids[i] for i in body["proposalIds"]], "run": run}
-            db.execute("UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
-            db.execute(
+            self.execute(db, "UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
+            self.execute(
+                db,
                 "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
                 (owner, body["requestId"], fingerprint, encode(result)),
             )
@@ -171,8 +187,7 @@ class Store:
                 action["origins"][field] = "manual"
                 action[field] = body[field]
 
-    @staticmethod
-    def publish(db, owner, run, ids):
+    def publish(self, db, owner, run, ids):
         actions = {a["id"]: a for a in run["actions"]}
         if any(i not in actions for i in ids):
             raise FlowError(422, "Неизвестное поручение.")
@@ -205,13 +220,15 @@ class Store:
                 "assignmentState": "pending",
                 "status": "todo",
             }
-            db.execute(
-                "INSERT INTO tasks VALUES(?,?,?,?,?)",
+            self.execute(
+                db,
+                "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
                 (task["id"], owner, run["runId"], a["id"], encode(task)),
             )
         for q in run["openQuestions"]:
-            db.execute(
-                "INSERT OR IGNORE INTO questions VALUES(?,?,?)",
+            self.execute(
+                db,
+                "INSERT INTO questions(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
                 (q["id"], owner, encode(q)),
             )
         snapshot = {
@@ -221,7 +238,8 @@ class Store:
             "phase": phase(run["actions"]),
             "publishedProposalIds": ids,
         }
-        db.execute(
+        self.execute(
+            db,
             "INSERT INTO publications VALUES(?,?,?,?)",
             (uid(), run["runId"], owner, encode(snapshot)),
         )
@@ -229,11 +247,11 @@ class Store:
 
     def list_items(self, owner, table):
         sql = {
-            "tasks": "SELECT data FROM tasks WHERE owner=? ORDER BY rowid",
-            "questions": "SELECT data FROM questions WHERE owner=? ORDER BY rowid",
+            "tasks": f"SELECT data FROM tasks WHERE owner=? ORDER BY {self.list_order}",
+            "questions": f"SELECT data FROM questions WHERE owner=? ORDER BY {self.list_order}",
         }[table]
         with closing(self.connect()) as db:
-            return [json.loads(row[0]) for row in db.execute(sql, (owner,))]
+            return [json.loads(row[0]) for row in self.execute(db, sql, (owner,))]
 
 
 def phase(actions):

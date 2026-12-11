@@ -51,9 +51,8 @@ def review_graph(saver, apply_command):
     return graph.compile(checkpointer=saver)
 
 
-def drive_review(db, run, command=None, apply_command=None):
+def drive_review(saver, run, command=None, apply_command=None):
     state = review_state(run)
-    saver = TransactionSaver(db)
     config = {"configurable": {"thread_id": run["runId"]}}
     graph = review_graph(saver, apply_command)
     # Pre-checkpoint drafts can be adopted at their current revision.
