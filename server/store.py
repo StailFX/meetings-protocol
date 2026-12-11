@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import contextmanager, closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 

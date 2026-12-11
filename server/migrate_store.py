@@ -16,7 +16,6 @@ import psycopg
 
 from .store import Store
 
-
 # Identity/rowid supplies board order only. Copy in that order and let the
 # destination generate fresh positions, so its next insert sorts after the import.
 TABLES = {
@@ -100,25 +99,27 @@ def migrate(direction, sqlite_path, dsn):
         raise ValueError("Set REPLICA_DATABASE_URL to the project's PostgreSQL DSN.")
     to_pg = direction == "to-postgres"
     counts = {}
-    with source_connection(sqlite_path, dsn, not to_pg) as source:
-        with destination_connection(sqlite_path, dsn, to_pg) as target:
-            for table, columns in TABLES.items():
-                markers = ", ".join(["%s" if to_pg else "?"] * len(columns))
-                insert = (
-                    f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({markers})"
-                )
-                original, copied = hashlib.sha256(), hashlib.sha256()
-                count = 0
-                with closing(target.cursor()) as writer:
-                    for batch in read_batches(source, table, columns):
-                        writer.executemany(insert, batch)
-                        update_digest(original, batch)
-                        count += len(batch)
-                for batch in read_batches(target, table, columns):
-                    update_digest(copied, batch)
-                if original.digest() != copied.digest():
-                    raise ValueError(f"Verification failed for {table}.")
-                counts[table] = count
+    with (
+        source_connection(sqlite_path, dsn, not to_pg) as source,
+        destination_connection(sqlite_path, dsn, to_pg) as target,
+    ):
+        for table, columns in TABLES.items():
+            markers = ", ".join(["%s" if to_pg else "?"] * len(columns))
+            insert = (
+                f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({markers})"
+            )
+            original, copied = hashlib.sha256(), hashlib.sha256()
+            count = 0
+            with closing(target.cursor()) as writer:
+                for batch in read_batches(source, table, columns):
+                    writer.executemany(insert, batch)
+                    update_digest(original, batch)
+                    count += len(batch)
+            for batch in read_batches(target, table, columns):
+                update_digest(copied, batch)
+            if original.digest() != copied.digest():
+                raise ValueError(f"Verification failed for {table}.")
+            counts[table] = count
     return counts
 
 

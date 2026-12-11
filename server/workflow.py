@@ -1,6 +1,6 @@
 """Resumable editor step. Domain data lives in runs; checkpoint and receipt commit together."""
 
-from contextlib import contextmanager, closing
+from contextlib import closing, contextmanager
 from typing import TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver

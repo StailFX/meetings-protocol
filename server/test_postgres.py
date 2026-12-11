@@ -33,6 +33,7 @@ class PostgresTests(unittest.TestCase):
         import psycopg
         from psycopg import sql
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
         from server.pg_store import PostgresStore
 
         name = f"f2_test_{uuid4().hex}"
