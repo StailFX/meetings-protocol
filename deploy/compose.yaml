@@ -1,0 +1,73 @@
+name: replica
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: replica
+      POSTGRES_USER: replica
+      POSTGRES_PASSWORD: ${REPLICA_PG_PASSWORD:?Set REPLICA_PG_PASSWORD in the server .env}
+    command: [postgres, -c, shared_buffers=64MB, -c, max_connections=20]
+    volumes:
+      - db:/var/lib/postgresql/data
+    networks: [database]
+    mem_limit: 384m
+    cpus: 0.40
+    pids_limit: 128
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U replica -d replica]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  api:
+    image: python:3.12-slim
+    restart: unless-stopped
+    init: true
+    user: '10001:10001'
+    working_dir: /app
+    environment:
+      PYTHONPATH: /deps
+      PYTHONDONTWRITEBYTECODE: '1'
+      REPLICA_DATABASE_URL: postgresql://replica:${REPLICA_PG_PASSWORD:?Set REPLICA_PG_PASSWORD in the server .env}@db:5432/replica
+      REPLICA_ALLOWED_HOSTS: ${REPLICA_ALLOWED_HOSTS:-}
+      REPLICA_SECURE_COOKIES: ${REPLICA_SECURE_COOKIES:-0}
+      GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
+      SBER_CA_BUNDLE: /app/ca.crt
+    command: [python, -m, uvicorn, stage:create_app, --factory, --host, 0.0.0.0, --port, '8000', --no-access-log]
+    volumes:
+      - ./release:/app:ro
+      - deps:/deps:ro
+    ports:
+      - '127.0.0.1:18787:8000'
+    networks: [database, egress]
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp:size=32m]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+  deps:
+    image: python:3.12-slim
+    profiles: [setup]
+    command: [python, -m, pip, install, --disable-pip-version-check, --no-cache-dir, --target, /deps, -r, /app/server/requirements.txt]
+    volumes:
+      - ./release:/app:ro
+      - deps:/deps
+    networks: [egress]
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+
+networks:
+  database:
+    internal: true
+  egress:
+
+volumes:
+  db:
+  deps:
