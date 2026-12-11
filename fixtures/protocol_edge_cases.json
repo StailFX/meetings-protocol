@@ -1,0 +1,412 @@
+{
+  "meetingDate": "2026-12-09",
+  "timeZone": "Europe/Moscow",
+  "participants": [
+    "Анна",
+    "Олег",
+    "Мария"
+  ],
+  "instructions": "Эталон для смыслового сравнения: допустимы эквивалентные формулировки. Пустая evidenceByField означает отсутствие опоры на поле. Вариант условного действия допустим как заметка до выполнения условия. Политика по устному согласию остаётся открытой.",
+  "cases": [
+    {
+      "id": "self-commitment",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Анна",
+          "text": "Я отправлю смету к пятнице."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Отправить смету",
+            "assignee": "Анна",
+            "dueDate": "2026-12-11",
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [
+                "s1"
+              ],
+              "dueDate": [
+                "s1"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": []
+      }
+    },
+    {
+      "id": "deadline-belongs-to-deliverable",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Мария",
+          "text": "Олег, уточни у Анны, успеет ли она с макетом к пятнице."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Уточнить у Анны готовность макета",
+            "assignee": "Олег",
+            "dueDate": null,
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [
+                "s1"
+              ],
+              "dueDate": []
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": [
+          "dueDate"
+        ]
+      }
+    },
+    {
+      "id": "no-speaker",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": null,
+          "text": "Я отправлю договор завтра."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Отправить договор",
+            "assignee": null,
+            "dueDate": "2026-12-10",
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [],
+              "dueDate": [
+                "s1"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": [
+          "assignee"
+        ]
+      }
+    },
+    {
+      "id": "reschedule",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Анна",
+          "text": "Я отправлю смету к пятнице."
+        },
+        {
+          "id": "s2",
+          "speaker": "Анна",
+          "text": "Поправка по смете: отправлю в понедельник, четырнадцатого."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Отправить смету",
+            "assignee": "Анна",
+            "dueDate": "2026-12-14",
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [
+                "s1"
+              ],
+              "dueDate": [
+                "s2"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": []
+      }
+    },
+    {
+      "id": "cancel-in-same-draft",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Анна",
+          "text": "Я отправлю смету к пятнице."
+        },
+        {
+          "id": "s2",
+          "speaker": "Мария",
+          "text": "Отменяем отправку сметы. Клиент закрыл запрос."
+        }
+      ],
+      "expected": {
+        "actions": [],
+        "decisions": [
+          {
+            "text": "Отменили отправку сметы",
+            "sources": [
+              "s2"
+            ]
+          }
+        ],
+        "clarify": []
+      }
+    },
+    {
+      "id": "conditional",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Олег",
+          "text": "Если клиент утвердит бюджет, я закажу баннеры."
+        },
+        {
+          "id": "s2",
+          "speaker": "Мария",
+          "text": "Бюджет пока не утверждён."
+        }
+      ],
+      "expected": {
+        "actions": [],
+        "decisions": [],
+        "clarify": [
+          "Утвердил ли клиент бюджет?"
+        ]
+      }
+    },
+    {
+      "id": "candidate-replaced",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Мария",
+          "text": "Анна, отправь смету к пятнице."
+        },
+        {
+          "id": "s2",
+          "speaker": "Мария",
+          "text": "Поправка: эту смету к пятнице отправляет Олег вместо Анны."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Отправить смету",
+            "assignee": "Олег",
+            "dueDate": "2026-12-11",
+            "evidenceByField": {
+              "action": [
+                "s1",
+                "s2"
+              ],
+              "assignee": [
+                "s2"
+              ],
+              "dueDate": [
+                "s2"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": []
+      }
+    },
+    {
+      "id": "negation",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Анна",
+          "text": "Баннеры пока не заказываем."
+        }
+      ],
+      "expected": {
+        "actions": [],
+        "decisions": [
+          {
+            "text": "Отложили заказ баннеров",
+            "sources": [
+              "s1"
+            ]
+          }
+        ],
+        "clarify": []
+      }
+    },
+    {
+      "id": "reported-promise",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Олег",
+          "text": "Кажется, смету собиралась взять Анна. С ней ещё не договорились."
+        }
+      ],
+      "expected": {
+        "actions": [],
+        "decisions": [],
+        "clarify": [
+          "Кто возьмёт смету?"
+        ]
+      }
+    },
+    {
+      "id": "asr-unclear-date",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Олег",
+          "text": "Я проверю договор за автора."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Проверить договор",
+            "assignee": "Олег",
+            "dueDate": null,
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [
+                "s1"
+              ],
+              "dueDate": []
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": [
+          "dueDate"
+        ]
+      }
+    },
+    {
+      "id": "two-actions",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": null,
+          "text": "Анна проверит договор, а я отправлю договор завтра."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Проверить договор",
+            "assignee": "Анна",
+            "dueDate": null,
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [
+                "s1"
+              ],
+              "dueDate": []
+            }
+          },
+          {
+            "title": "Отправить договор",
+            "assignee": null,
+            "dueDate": "2026-12-10",
+            "evidenceByField": {
+              "action": [
+                "s1"
+              ],
+              "assignee": [],
+              "dueDate": [
+                "s1"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": [
+          "Проверить договор: dueDate",
+          "Отправить договор: assignee"
+        ]
+      }
+    },
+    {
+      "id": "oral-acceptance",
+      "segments": [
+        {
+          "id": "s1",
+          "speaker": "Мария",
+          "text": "Олег, проверь договор к пятнице."
+        },
+        {
+          "id": "s2",
+          "speaker": "Олег",
+          "text": "Да, беру, проверю договор к пятнице."
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "title": "Проверить договор",
+            "assignee": "Олег",
+            "dueDate": "2026-12-11",
+            "evidenceByField": {
+              "action": [
+                "s1",
+                "s2"
+              ],
+              "assignee": [
+                "s1",
+                "s2"
+              ],
+              "dueDate": [
+                "s1",
+                "s2"
+              ]
+            }
+          }
+        ],
+        "decisions": [],
+        "clarify": []
+      }
+    }
+  ],
+  "publicationChecks": [
+    {
+      "event": "manager_publishes_complete_action",
+      "expected": "pending; вне личной нагрузки"
+    },
+    {
+      "event": "different_person_accepts",
+      "expected": "отказ, pending"
+    },
+    {
+      "event": "intended_person_accepts_in_ui",
+      "expected": "accepted; одна карточка"
+    },
+    {
+      "event": "duplicate_publish_or_duplicate_accept",
+      "expected": "тот же taskId, согласие сохраняется"
+    },
+    {
+      "event": "reassign_and_old_person_accepts_stale_revision",
+      "expected": "отказ; новый адресат pending"
+    }
+  ]
+}

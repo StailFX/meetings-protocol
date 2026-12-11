@@ -1,0 +1,72 @@
+{
+  "meetingDate": "2026-12-09",
+  "timezone": "Europe/Moscow",
+  "segments": [
+    {
+      "id": "s1",
+      "speaker": "Анна",
+      "text": "Я отправлю клиенту обновлённую смету к пятнице."
+    },
+    {
+      "id": "s2",
+      "speaker": "Олег",
+      "text": "Ещё договорились запросить у клиента исходники баннеров. Кто этим займётся и когда, уточним после встречи."
+    },
+    {
+      "id": "s3",
+      "speaker": "Анна",
+      "text": "Утвердили вариант Б для главной страницы."
+    },
+    {
+      "id": "s4",
+      "speaker": "Олег",
+      "text": "Клиент ещё не подтвердил, какой язык нужен для второй версии сайта."
+    }
+  ],
+  "expectedAnalysis": {
+    "decisions": [
+      {
+        "segmentId": "s3",
+        "text": "Утвердили вариант Б для главной страницы"
+      }
+    ],
+    "proposedActions": [
+      {
+        "id": "a1",
+        "segmentId": "s1",
+        "title": "Отправить клиенту обновлённую смету",
+        "assignee": "Анна",
+        "dueDate": "2026-12-11"
+      },
+      {
+        "id": "a2",
+        "segmentId": "s2",
+        "title": "Запросить у клиента исходники баннеров",
+        "assignee": null,
+        "dueDate": null
+      }
+    ],
+    "clarifications": [
+      {
+        "actionId": "a2",
+        "question": "Кто запросит исходники баннеров и к какому сроку?"
+      }
+    ],
+    "openQuestions": [
+      {
+        "segmentId": "s4",
+        "text": "Какой язык нужен для второй версии сайта?"
+      }
+    ]
+  },
+  "expectedAfterManagerPublishesA1": {
+    "proposalId": "a1",
+    "assignmentState": "pending",
+    "countsTowardsAssigneeWorkload": false
+  },
+  "expectedAfterAnnaAcceptsA1": {
+    "proposalId": "a1",
+    "assignmentState": "accepted",
+    "countsTowardsAssigneeWorkload": true
+  }
+}
