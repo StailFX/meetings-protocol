@@ -32,6 +32,7 @@ services:
       REPLICA_DATABASE_URL: postgresql://replica:${REPLICA_PG_PASSWORD:?Set REPLICA_PG_PASSWORD in the server .env}@db:5432/replica
       REPLICA_ALLOWED_HOSTS: ${REPLICA_ALLOWED_HOSTS:-}
       REPLICA_SECURE_COOKIES: ${REPLICA_SECURE_COOKIES:-0}
+      REPLICA_SHARED_WORKSPACE: ${REPLICA_SHARED_WORKSPACE:-0}
       GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
       SBER_CA_BUNDLE: /app/ca.crt
     command: [python, -m, uvicorn, stage:create_app, --factory, --host, 0.0.0.0, --port, '8000', --no-access-log]

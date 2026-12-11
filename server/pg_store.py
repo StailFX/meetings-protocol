@@ -36,6 +36,10 @@ class PostgresStore(Store):
                         id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL,
                         position BIGINT GENERATED ALWAYS AS IDENTITY
                     );
+                    CREATE TABLE IF NOT EXISTS agendas (
+                        id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL,
+                        position BIGINT GENERATED ALWAYS AS IDENTITY
+                    );
                     CREATE TABLE IF NOT EXISTS publications (
                         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, owner TEXT NOT NULL,
                         snapshot TEXT NOT NULL

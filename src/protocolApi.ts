@@ -9,6 +9,7 @@ export type Action = Fields & {
 export type Run = {
   runId: string
   meetingId: string
+  meetingTitle?: string
   sourceRevisionId: string
   revision: number
   participants: string[]

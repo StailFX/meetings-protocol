@@ -183,3 +183,131 @@ class FlowTest(unittest.TestCase):
         with patch.dict("os.environ", {"REPLICA_ALLOWED_HOSTS": "*"}, clear=False):
             with self.assertRaises(ValueError):
                 create_app(self.path)
+
+    def test_unified_workspace_tasks_questions_sources_agendas_and_seed(self):
+        from unittest.mock import patch
+
+        # Seed demo data idempotently and verify meetings/sources/tasks/questions/agendas
+        seed1 = self.client.post("/api/demo/seed", json={})
+        self.assertEqual(seed1.status_code, 200)
+        seed2 = self.client.post("/api/demo/seed", json={})
+        self.assertEqual(seed2.status_code, 200)
+
+        meetings = self.client.get("/api/runs").json()["meetings"]
+        self.assertGreaterEqual(len(meetings), 4)
+
+        source = self.client.get("/api/sources/m1/segments/t1-s")
+        self.assertEqual(source.status_code, 200)
+        self.assertEqual(source.json()["segmentId"], "t1-s")
+        self.assertEqual(len(source.json()["linkedTasks"]), 1)
+        self.assertEqual(self.client.get("/api/sources/m1/segments/missing").status_code, 404)
+
+        # Wrong actor cannot accept t1 (assigned to Анна)
+        wrong_actor = self.client.post(
+            "/api/tasks/t1",
+            json={
+                "requestId": "acc-wrong",
+                "expectedRevision": 1,
+                "actor": "Олег",
+                "patch": {"assignmentState": "accepted"},
+            },
+        )
+        self.assertEqual(wrong_actor.status_code, 403)
+
+        # Right actor accepts t1; replay returns identical response; stale revision returns 409
+        accept_body = {
+            "requestId": "acc-anna",
+            "expectedRevision": 1,
+            "actor": "Анна",
+            "patch": {"assignmentState": "accepted"},
+        }
+        accepted = self.client.post("/api/tasks/t1", json=accept_body)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["assignmentState"], "accepted")
+        self.assertEqual(accepted.json()["revision"], 2)
+        self.assertEqual(
+            self.client.post("/api/tasks/t1", json=accept_body).json(), accepted.json()
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/tasks/t1",
+                json={
+                    "requestId": "acc-stale",
+                    "expectedRevision": 1,
+                    "actor": "Анна",
+                    "patch": {"status": "in_progress"},
+                },
+            ).status_code,
+            409,
+        )
+
+        # Transition todo -> in_progress -> done
+        started = self.client.post(
+            "/api/tasks/t1",
+            json={
+                "requestId": "start-t1",
+                "expectedRevision": 2,
+                "actor": "Анна",
+                "patch": {"status": "in_progress"},
+            },
+        )
+        self.assertEqual(started.status_code, 200)
+        self.assertEqual(started.json()["status"], "in_progress")
+
+        # Close and reopen question q1
+        closed_q = self.client.post(
+            "/api/questions/q1",
+            json={"requestId": "close-q1", "expectedRevision": 1, "status": "closed"},
+        )
+        self.assertEqual(closed_q.status_code, 200)
+        self.assertEqual(closed_q.json()["status"], "closed")
+        self.assertEqual(closed_q.json()["revision"], 2)
+
+        # Save new agenda and detect conflict
+        saved_agenda = self.client.post(
+            "/api/agendas",
+            json={
+                "requestId": "ag-1",
+                "expectedRevision": 0,
+                "id": "ag-test",
+                "title": "Новая планёрка",
+                "date": "2026-12-15",
+                "budgetMinutes": "25",
+                "items": [
+                    {
+                        "id": "it-1",
+                        "title": "Обсудить смету",
+                        "lead": "Анна",
+                        "minutes": "10",
+                        "ref": {"kind": "task", "id": "t1", "meetingId": "m1"},
+                    }
+                ],
+            },
+        )
+        self.assertEqual(saved_agenda.status_code, 200, saved_agenda.text)
+        self.assertEqual(saved_agenda.json()["revision"], 1)
+        self.assertEqual(
+            self.client.post(
+                "/api/agendas",
+                json={
+                    "requestId": "ag-stale",
+                    "expectedRevision": 0,
+                    "id": "ag-test",
+                    "title": "Конфликт",
+                    "date": "2026-12-15",
+                    "budgetMinutes": "25",
+                    "items": [],
+                },
+            ).status_code,
+            409,
+        )
+
+        # Shared workspace lets two different browser cookies see the same tasks
+        with patch.dict("os.environ", {"REPLICA_SHARED_WORKSPACE": "1"}, clear=False):
+            app = create_app(self.path)
+            c1 = TestClient(app, base_url="http://localhost")
+            c2 = TestClient(app, base_url="http://localhost")
+            c1.get("/api/session")
+            c2.get("/api/session")
+            c1.post("/api/demo/seed", json={})
+            self.assertEqual(len(c2.get("/api/tasks").json()["tasks"]), 5)

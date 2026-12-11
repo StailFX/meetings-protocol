@@ -41,6 +41,7 @@ class Start(Command):
     timeZone: Name
     participants: list[Name] = Field(min_length=1, max_length=100)
     mode: Literal["live", "manual"]
+    meetingTitle: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
 
     @field_validator("meetingDate")
     @classmethod
@@ -84,6 +85,77 @@ class Publish(Revision):
         return values
 
 
+class TaskPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assignmentState: Literal["accepted", "rejected"] | None = None
+    status: Literal["todo", "in_progress", "done"] | None = None
+
+
+class TaskUpdate(Revision):
+    actor: Name
+    patch: TaskPatch
+
+
+class QuestionUpdate(Revision):
+    status: Literal["open", "closed"]
+
+
+class AgendaRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["question", "task"]
+    id: Name
+    meetingId: Name
+
+
+class AgendaItemInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Name
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    lead: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] = ""
+    minutes: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10)]
+    ref: AgendaRef | None = None
+
+    @field_validator("minutes")
+    @classmethod
+    def positive_minutes(cls, value):
+        if not re.fullmatch(r"[1-9]\d*", value) or int(value) > 10000:
+            raise ValueError("Длительность должна быть целым числом больше нуля.")
+        return value
+
+
+class AgendaSave(Revision):
+    id: Name
+    teamId: Name = "demo"
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    date: str
+    budgetMinutes: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10)]
+    items: list[AgendaItemInput] = Field(max_length=100)
+
+    @field_validator("date")
+    @classmethod
+    def validate_agenda_date(cls, value):
+        return iso_date(value)
+
+    @field_validator("budgetMinutes")
+    @classmethod
+    def positive_budget(cls, value):
+        if not re.fullmatch(r"[1-9]\d*", value) or int(value) > 10000:
+            raise ValueError("Бюджет времени должен быть положительным числом.")
+        return value
+
+    @field_validator("items")
+    @classmethod
+    def unique_refs(cls, items):
+        seen = set()
+        for item in items:
+            if item.ref:
+                key = (item.ref.kind, item.ref.meetingId, item.ref.id)
+                if key in seen:
+                    raise ValueError("Один и тот же источник нельзя добавить в повестку дважды.")
+                seen.add(key)
+        return items
+
+
 def iso_date(value):
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         raise ValueError("Требуется календарная дата ГГГГ-ММ-ДД.")
@@ -94,6 +166,12 @@ def owner(request: Request):
     token = request.cookies.get(COOKIE, "")
     if not re.fullmatch(r"[0-9a-f]{64}", token):
         raise FlowError(401, "Откройте сеанс редактора.")
+    if os.environ.get("REPLICA_SHARED_WORKSPACE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return "team:default"
     return hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -145,21 +223,28 @@ def build_run(body):
         for a in analysis["actions"]
     ]
     run_id, meeting_id, source_id = uid(), uid(), uid()
+    meeting_title = (body.get("meetingTitle") or "").strip() or (
+        f"Встреча {'.'.join(reversed(body['meetingDate'].split('-')))}"
+    )
     questions = [
         {
             **q,
             "id": uid(),
             "status": "open",
+            "revision": 1,
             "meetingId": meeting_id,
+            "meetingTitle": meeting_title,
             "runId": run_id,
             "sourceRevisionId": source_id,
             "quote": q.get("quote", quotes[q["segmentId"]]),
+            "source": {"meetingId": meeting_id, "segmentId": q["segmentId"]},
         }
         for q in analysis["openQuestions"]
     ]
     return {
         "runId": run_id,
         "meetingId": meeting_id,
+        "meetingTitle": meeting_title,
         "sourceRevisionId": source_id,
         "meetingDate": body["meetingDate"],
         "timeZone": body["timeZone"],
@@ -271,6 +356,28 @@ def create_app(path=None):
             )
         return {"ok": True}
 
+    @app.get("/api/runs")
+    def list_runs(user=Depends(owner)):
+        runs = store.list_runs(user)
+        meetings = [
+            {
+                "id": r["meetingId"],
+                "runId": r["runId"],
+                "title": r.get("meetingTitle") or f"Встреча {r['meetingDate']}",
+                "meetingDate": r["meetingDate"],
+                "timeZone": r["timeZone"],
+                "participants": r.get("participants", []),
+                "mode": r.get("mode", "manual"),
+                "phase": r.get("phase", "review"),
+                "segmentCount": len(r.get("segments", [])),
+                "actionCount": len(r.get("actions", [])),
+                "publishedCount": len([a for a in r.get("actions", []) if a.get("taskId")]),
+                "questionCount": len(r.get("openQuestions", [])),
+            }
+            for r in runs
+        ]
+        return {"meetings": meetings}
+
     @app.post("/api/runs")
     def start(command: Start, user=Depends(owner)):
         body = command.model_dump()
@@ -288,12 +395,48 @@ def create_app(path=None):
     def publish(run_id: str, command: Publish, user=Depends(owner)):
         return store.change(user, run_id, command.model_dump(), publish=True)
 
+    @app.get("/api/sources/{meeting_id}")
+    def meeting_source(meeting_id: str, user=Depends(owner)):
+        return store.get_source(user, meeting_id)
+
+    @app.get("/api/sources/{meeting_id}/segments/{segment_id}")
+    def segment_source(meeting_id: str, segment_id: str, user=Depends(owner)):
+        return store.get_source(user, meeting_id, segment_id)
+
     @app.get("/api/tasks")
     def tasks(user=Depends(owner)):
         return {"tasks": store.list_items(user, "tasks")}
 
+    @app.get("/api/tasks/{task_id}")
+    def get_task(task_id: str, user=Depends(owner)):
+        return store.get_task(user, task_id)
+
+    @app.post("/api/tasks/{task_id}")
+    def update_task(task_id: str, command: TaskUpdate, user=Depends(owner)):
+        return store.update_task(user, task_id, command.model_dump())
+
     @app.get("/api/questions")
     def questions(user=Depends(owner)):
         return {"questions": store.list_items(user, "questions")}
+
+    @app.post("/api/questions/{question_id}")
+    def update_question(question_id: str, command: QuestionUpdate, user=Depends(owner)):
+        return store.update_question(user, question_id, command.model_dump())
+
+    @app.get("/api/agendas")
+    def list_agendas(user=Depends(owner)):
+        return {"agendas": store.list_items(user, "agendas")}
+
+    @app.get("/api/agendas/{agenda_id}")
+    def get_agenda(agenda_id: str, user=Depends(owner)):
+        return store.get_agenda(user, agenda_id)
+
+    @app.post("/api/agendas")
+    def save_agenda(command: AgendaSave, user=Depends(owner)):
+        return store.save_agenda(user, command.model_dump())
+
+    @app.post("/api/demo/seed")
+    def seed_demo(user=Depends(owner)):
+        return store.seed_demo(user)
 
     return app

@@ -1,27 +1,61 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { activeRunKey, api, ApiError, mutate, pendingCommand, rejectedInput, replay } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
+
+export type ProtocolMeetingItem = {
+  id: string
+  runId: string
+  title: string
+  meetingDate: string
+  publishedCount?: number
+  actionCount?: number
+}
+
+export type ProtocolContext = {
+  basePath?: string
+  route?: string
+  embedded?: boolean
+  navigate?: (path: string) => void
+  onChanged?: (entity: 'run' | 'task' | 'question') => void
+  services?: {
+    listMeetings?: () => Promise<readonly ProtocolMeetingItem[]>
+  }
+}
 
 const initialDate = () => {
   const local = new Date()
   return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
 }
 
-function startParams() {
+function routeRunId(route?: string) {
+  const match = route?.match(/^\/protocols\/([^/?#]+)\/?$/)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
+}
+
+function startParams(route?: string) {
   const url = new URL(window.location.href)
   return {
-    runId: url.searchParams.get('runId') || localStorage.getItem(activeRunKey),
+    runId: routeRunId(route) || url.searchParams.get('runId') || localStorage.getItem(activeRunKey),
     segmentId: url.searchParams.get('segmentId'),
   }
 }
 
-function remember(runId: string | null) {
-  const url = new URL(window.location.href)
+function remember(runId: string | null, embedded?: boolean) {
   if (runId) {
     localStorage.setItem(activeRunKey, runId)
-    url.searchParams.set('runId', runId)
   } else {
     localStorage.removeItem(activeRunKey)
+  }
+  if (embedded) return
+  const url = new URL(window.location.href)
+  if (runId) {
+    url.searchParams.set('runId', runId)
+  } else {
     url.searchParams.delete('runId')
     url.searchParams.delete('segmentId')
   }
@@ -53,6 +87,7 @@ function Row({
   change,
   save,
   select,
+  openSource,
 }: {
   action: Action
   draft?: Partial<Fields>
@@ -64,6 +99,7 @@ function Row({
   change: (field: keyof Fields, value: string | null) => void
   save: () => void
   select: () => void
+  openSource?: () => void
 }) {
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
@@ -135,6 +171,13 @@ function Row({
       <details open={source || undefined} data-segment={action.segmentId}>
         <summary>Исходная реплика</summary>
         <blockquote>{action.quote}</blockquote>
+        {openSource && (
+          <p className="protocol-source-jump">
+            <button type="button" className="protocol-link-btn" onClick={openSource}>
+              Открыть в транскрипте ↗
+            </button>
+          </p>
+        )}
       </details>
       <footer>
         <button
@@ -161,12 +204,15 @@ function Row({
 export default function LiveProtocol({
   boardUrl,
   demoUrl = '?demo=1',
+  context,
 }: {
   boardUrl?: string
   demoUrl?: string
+  context?: ProtocolContext
 }) {
-  const [params] = useState(startParams)
+  const [params] = useState(() => startParams(context?.route))
   const [run, setRun] = useState<Run | null>(null)
+  const [meetings, setMeetings] = useState<readonly ProtocolMeetingItem[]>([])
   const [restoring, setRestoring] = useState(true)
   const [restoreError, setRestoreError] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -175,6 +221,7 @@ export default function LiveProtocol({
   const [busy, setBusy] = useState(false)
   const locked = useRef(false)
   const [mode, setMode] = useState<'live' | 'manual'>('live')
+  const [meetingTitle, setMeetingTitle] = useState('')
   const [text, setText] = useState('')
   const [names, setNames] = useState('')
   const participants = [
@@ -195,7 +242,19 @@ export default function LiveProtocol({
   const area = useRef<HTMLDivElement>(null)
   const runPath = '/runs/' + encodeURIComponent(run?.runId || '')
   const board =
-    boardUrl || new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href
+    context?.embedded
+      ? `${(context.basePath ?? '/').replace(/\/$/, '')}/board`
+      : boardUrl || new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href
+
+  const refreshMeetings = () => {
+    if (!context?.services?.listMeetings) return
+    void context.services.listMeetings().then(setMeetings).catch(() => {})
+  }
+
+  useEffect(() => {
+    const requested = routeRunId(context?.route)
+    if (requested && requested !== resumeId) setResumeId(requested)
+  }, [context?.route])
 
   useEffect(() => {
     let active = true
@@ -205,11 +264,13 @@ export default function LiveProtocol({
     ;(async () => {
       await api('/session')
       if (!active) return
+      refreshMeetings()
       const pending = pendingCommand()
       let target = resumeId
       const saved = pending?.path === '/runs' ? pending.body : !target ? rejectedInput() : null
       if (saved) {
         if (typeof saved.transcript === 'string') setText(saved.transcript)
+        if (typeof saved.meetingTitle === 'string') setMeetingTitle(saved.meetingTitle)
         if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
         if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
         if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
@@ -220,16 +281,22 @@ export default function LiveProtocol({
         if (!active) return
         const resumed = 'run' in result ? result.run : result
         // Honor an explicit link to another run even if an old command finishes.
-        target = new URLSearchParams(location.search).get('runId') || resumed.runId
-        remember(target)
+        target = routeRunId(context?.route) || new URLSearchParams(location.search).get('runId') || resumed.runId
+        remember(target, context?.embedded)
       }
       const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target)) : null
       if (active) setRun(restored)
     })()
       .catch((err) => {
         if (active) {
-          setRestoreError(!(err instanceof ApiError && err.code === 'provider_failed' && !resumeId))
-          setError(message(err))
+          if (err instanceof ApiError && err.status === 404 && resumeId) {
+            remember(null, context?.embedded)
+            setResumeId(null)
+            setRun(null)
+          } else {
+            setRestoreError(!(err instanceof ApiError && err.code === 'provider_failed' && !resumeId))
+            setError(message(err))
+          }
         }
       })
       .finally(() => {
@@ -279,17 +346,25 @@ export default function LiveProtocol({
   function start() {
     void perform(async () => {
       if (!participants.length) throw new Error('Укажите хотя бы одного участника.')
-      const value = await mutate<Run>('/runs', {
+      const payload: Record<string, unknown> = {
         mode,
         transcript: text,
         participants,
         meetingDate,
         timeZone: zone,
-      })
-      remember(value.runId)
+      }
+      if (meetingTitle.trim()) payload.meetingTitle = meetingTitle.trim()
+      const value = await mutate<Run>('/runs', payload)
+      remember(value.runId, context?.embedded)
       setRun(value)
       setText('')
+      setMeetingTitle('')
       setConflict(false)
+      refreshMeetings()
+      context?.onChanged?.('run')
+      if (context?.embedded && context.navigate) {
+        context.navigate('/protocols/' + encodeURIComponent(value.runId))
+      }
     })
   }
   function newMeeting() {
@@ -298,7 +373,7 @@ export default function LiveProtocol({
       !window.confirm('Открыть новую встречу и закрыть несохранённые правки?')
     )
       return
-    remember(null)
+    remember(null, context?.embedded)
     setResumeId(null)
     setRun(null)
     setSourceId(null)
@@ -308,6 +383,9 @@ export default function LiveProtocol({
     setError('')
     setNotice('')
     if (restoreError) setAttempt((i) => i + 1)
+    if (context?.embedded && context.navigate) {
+      context.navigate('/protocols')
+    }
   }
 
   function change(action: Action, field: keyof Fields, value: string | null) {
@@ -355,13 +433,25 @@ export default function LiveProtocol({
       setRun(result.run)
       setChoices([])
       setNotice('Выбранные поручения опубликованы.')
+      refreshMeetings()
+      context?.onChanged?.('task')
     })
   }
+
+  function followBoard(event: MouseEvent<HTMLAnchorElement>) {
+    if (!context?.navigate || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey) return
+    event.preventDefault()
+    context.navigate('/board')
+  }
+
+  const Root = context?.embedded ? 'section' : 'main'
+
   return (
-    <main className="replica-protocol">
+    <Root className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`} aria-label="Протокол встречи">
       <div className="protocol-page" ref={area}>
         <header className="protocol-intro">
-          <h1>Протокол встречи</h1>
+          <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
+          <h1>{run?.meetingTitle || 'Протокол встречи'}</h1>
           {run && (
             <p>
               {run.meetingDate} · {run.timeZone} · {run.mode === 'live' ? 'Разбор GigaChat' : 'Ручной разбор'}
@@ -369,12 +459,42 @@ export default function LiveProtocol({
           )}
         </header>
         <nav className="protocol-nav" aria-label="Разделы">
-          <a href={board}>Открыть доску</a>
-          <a href={demoUrl}>Пример протокола</a>
+          {!context?.embedded && <a href={board} onClick={followBoard}>Открыть доску</a>}
+          {!context?.embedded && <a href={demoUrl}>Пример протокола</a>}
           {(run || (restoreError && resumeId)) && (
             <button type="button" disabled={busy} onClick={newMeeting}>
               Новая встреча
             </button>
+          )}
+          {meetings.length > 0 && (
+            <label className="protocol-picker">
+              <span>Сохранённые встречи</span>
+              <select
+                value={run?.runId ?? ''}
+                onChange={(e) => {
+                  const nextId = e.target.value
+                  if (!nextId) {
+                    newMeeting()
+                    return
+                  }
+                  remember(nextId, context?.embedded)
+                  setResumeId(nextId)
+                  setSourceId(null)
+                  setDrafts({})
+                  setChoices([])
+                  if (context?.embedded && context.navigate) {
+                    context.navigate('/protocols/' + encodeURIComponent(nextId))
+                  }
+                }}
+              >
+                <option value="">Новая расшифровка…</option>
+                {meetings.map((m) => (
+                  <option key={m.runId} value={m.runId}>
+                    {m.title} ({m.meetingDate})
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
         </nav>
         {error && (
@@ -398,6 +518,18 @@ export default function LiveProtocol({
             }}
           >
             <h2>Разбор расшифровки</h2>
+            {context?.embedded && (
+              <label className="protocol-meeting-title">
+                Название встречи (необязательно)
+                <input
+                  disabled={busy}
+                  maxLength={200}
+                  value={meetingTitle}
+                  placeholder="Например: Планёрка по запуску"
+                  onChange={(e) => setMeetingTitle(e.target.value)}
+                />
+              </label>
+            )}
             <label>
               Расшифровка
               <textarea
@@ -472,6 +604,14 @@ export default function LiveProtocol({
                   selected={selected.includes(action.id)}
                   change={(field, value) => change(action, field, value)}
                   save={() => save(action)}
+                  openSource={
+                    context?.navigate
+                      ? () =>
+                          context.navigate!(
+                            `/sources/${encodeURIComponent(run.meetingId)}/segments/${encodeURIComponent(action.segmentId)}`,
+                          )
+                      : undefined
+                  }
                   select={() =>
                     setChoices((ids) =>
                       ids.includes(action.id) ? ids.filter((id) => id !== action.id) : [...ids, action.id],
@@ -511,6 +651,6 @@ export default function LiveProtocol({
           </div>
         )}
       </div>
-    </main>
+    </Root>
   )
 }

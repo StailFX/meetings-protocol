@@ -23,6 +23,7 @@ TABLES = {
     "receipts": ("owner", "key", "fingerprint", "result", "lease", "expires"),
     "tasks": ("id", "owner", "run_id", "proposal_id", "data"),
     "questions": ("id", "owner", "data"),
+    "agendas": ("id", "owner", "data"),
     "publications": ("id", "run_id", "owner", "snapshot"),
 }
 
