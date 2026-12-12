@@ -161,6 +161,10 @@ export const ActionBar = styled.nav`
   &:empty {
     display: none;
   }
+
+  &:empty + * {
+    margin-top: 20px;
+  }
 `
 
 export const AlertBanner = styled.p`
