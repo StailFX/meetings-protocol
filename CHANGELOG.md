@@ -3,6 +3,14 @@
 Все заметные изменения проекта фиксируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Семантическому версионированию](https://semver.org/lang/ru/).
 
+## [1.2.0] - 2026-12-12
+
+### Добавлено
+- **Изолированная стилизация на Emotion (`@emotion/react`, `@emotion/styled`, `@emotion/cache`)**: введён `src/theme.tsx` с палитрой `protocolTheme`, изолированным кэшем `createCache({ key: 'rp' })` и провайдером `ProtocolEmotionProvider`, а также стилизованные компоненты (`ProtocolSurface`, `HeroBanner`, `HeroWave`, `PanelCard`, `ActionBar`, `NoticeBanner`, `SkeletonPanel` и др.) с полным сохранением визуального дизайна v1.1.0.
+- **Управление состоянием на Redux Toolkit (`@reduxjs/toolkit`, `react-redux`)**: добавлены `src/store/protocolSlice.ts` и `src/store/index.ts` (`createProtocolStore`, изолированное хранилище на каждый `mount()`), управляющие списком сохранённых встреч (`runs`), выбранным запуском (`selectedRunId`), режимом разбора (`provider`), флагом `aiParseEnabled`, состоянием загрузки (`busy`) и уведомлениями (`error` / `notice`).
+- **Конфигурация и фича-флаги BroJS (`src/brojsRuntime.ts`)**: добавлена безопасная загрузка виртуального модуля `https://brojs.ru/virtual-module.js` с валидацией адреса API (`resolveSafeApiBaseUrl`), разрешением булевых фича-флагов и query-переопределений `?ff_aiParse=...` (`resolveBooleanFeature`), а также поддержкой навигации `meetings-board.main` в автономном и встроенном режимах.
+- **Переключатель авторазбора (`aiParseEnabled`)**: при отключённом флаге форма автоматически переключается на режим «По репликам», скрывает недоступную опцию авторазбора и отображает поясняющее уведомление на русском языке.
+
 ## [1.1.0] - 2026-12-12
 
 ### Изменено
