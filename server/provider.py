@@ -15,7 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 
 class ProviderError(Exception):
-    """Public diagnostic suitable for returning without transcript or credentials."""
+    """Technical diagnostic for logs; ``code`` selects the public message.
+
+    Codes: provider_timeout, provider_quota, provider_auth, provider_bad_output,
+    provider_unavailable. Messages never carry transcript or credentials.
+    """
+
+    def __init__(self, message, code="provider_bad_output"):
+        super().__init__(message)
+        self.code = code
 
 
 Text = Annotated[
@@ -70,14 +78,18 @@ def _post(client, url, stage, **options):
         response.raise_for_status()
         return response.json()
     except httpx.TimeoutException:
-        raise ProviderError(f"GigaChat: истекло время ожидания ({stage}).") from None
-    except httpx.HTTPStatusError as failure:
         raise ProviderError(
-            f"GigaChat: HTTP {failure.response.status_code} ({stage})."
+            f"GigaChat: истекло время ожидания ({stage}).", "provider_timeout"
         ) from None
+    except httpx.HTTPStatusError as failure:
+        status = failure.response.status_code
+        code = {429: "provider_quota", 401: "provider_auth", 403: "provider_auth"}.get(
+            status, "provider_unavailable"
+        )
+        raise ProviderError(f"GigaChat: HTTP {status} ({stage}).", code) from None
     except (httpx.RequestError, ValueError):
         raise ProviderError(
-            f"GigaChat: ошибка соединения или формата ({stage})."
+            f"GigaChat: ошибка соединения или формата ({stage}).", "provider_unavailable"
         ) from None
 
 
@@ -94,7 +106,7 @@ def _extract(state):
     key = os.environ.get("GIGACHAT_CREDENTIALS")
     if not key:
         raise ProviderError(
-            "Для живого разбора укажите GIGACHAT_CREDENTIALS на сервере."
+            "Для живого разбора укажите GIGACHAT_CREDENTIALS на сервере.", "provider_auth"
         )
     try:
         with _client() as client:
@@ -110,7 +122,7 @@ def _extract(state):
                 or not isinstance(token.get("access_token"), str)
                 or not token["access_token"]
             ):
-                raise ProviderError("GigaChat: в ответе OAuth отсутствует токен.")
+                raise ProviderError("GigaChat: в ответе OAuth отсутствует токен.", "provider_auth")
             response = _post(
                 client,
                 "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",
@@ -131,7 +143,7 @@ def _extract(state):
             )
     except (OSError, ssl.SSLError):
         raise ProviderError(
-            "Проверьте серверный сертификат доверия GigaChat."
+            "Проверьте серверный сертификат доверия GigaChat.", "provider_unavailable"
         ) from None
     try:
         choice = response["choices"][0]

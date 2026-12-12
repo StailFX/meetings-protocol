@@ -377,10 +377,10 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(preflight.status_code, 204)
             self.assertEqual(preflight.headers.get("access-control-allow-origin"), origin)
             self.assertEqual(preflight.headers.get("access-control-allow-credentials"), "true")
-            self.assertEqual(preflight.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS")
+            self.assertEqual(preflight.headers.get("access-control-allow-methods"), "GET, POST, PATCH, DELETE, OPTIONS")
             self.assertEqual(
                 preflight.headers.get("access-control-allow-headers"),
-                "Content-Type, X-Replica-Session",
+                "Content-Type, X-Replica-Session, X-Request-Id",
             )
             self.assertEqual(preflight.headers.get("access-control-max-age"), "600")
             self.assertEqual(preflight.headers.get("vary"), "Origin")
