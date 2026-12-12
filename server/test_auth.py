@@ -71,6 +71,19 @@ class AuthCase(unittest.TestCase):
         return client, accepted.json()
 
     # ---- registration, login, sessions --------------------------------
+    def test_demo_assignee_can_accept_own_task(self):
+        app = self.make_app()
+        client, data = self.register(app, name="Анна")
+        self.assertEqual(client.post("/api/demo/seed", json={}).status_code, 200)
+        tasks = client.get("/api/tasks").json()["tasks"]
+        task = next(t for t in tasks if t["assignee"] == "Анна" and t["assignmentState"] == "pending")
+        self.assertEqual(task.get("assigneeUserId"), data["user"]["id"])
+        response = client.post("/api/tasks/" + task["id"], json={
+            "expectedRevision": task["revision"], "requestId": "accept-demo",
+            "patch": {"assignmentState": "accepted"},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_register_login_me_and_cookie(self):
         app = self.make_app()
         client, body = self.register(app, email="Owner@Example.com ")
