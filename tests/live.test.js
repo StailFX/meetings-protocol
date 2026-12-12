@@ -576,3 +576,16 @@ test('host route with query keeps the new form hidden while fetching a draft', a
   fireEvent.keyDown(card.getByRole('grid'), { key: 'Enter' })
   expect(card.getByLabelText('Срок').textContent).toBe('12 декабря 2026')
 })
+
+test('keeps the form hidden while the initial meeting picker is pending', async () => {
+  let finish
+  const list = new Promise(resolve => { finish = resolve })
+  await act(async () => {
+    render(React.createElement(LiveProtocol, {
+      context: { embedded: true, auth: { role: 'owner' }, services: { listMeetings: () => list } },
+    }))
+  })
+  expect(screen.queryByLabelText('Расшифровка')).toBeNull()
+  await act(async () => { finish([]) })
+  expect(await screen.findByLabelText('Расшифровка')).toBeTruthy()
+})

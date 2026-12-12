@@ -436,12 +436,21 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     }
   }, [dispatch, propAiParseEnabled, storeAiParseEnabled])
 
-  const refreshMeetings = () => {
+  const refreshMeetings = async (active = () => true) => {
     if (!context?.services?.listMeetings) return
-    void context.services
-      .listMeetings()
-      .then((list) => dispatch(setRuns(list)))
-      .catch(() => {})
+    // The optional picker must not strand the editor if the host stops responding.
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      const list = await Promise.race([
+        context.services.listMeetings(),
+        new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 8000) }),
+      ])
+      if (list && active()) dispatch(setRuns(list))
+    } catch {
+      // The form and direct run links still work without the picker.
+    } finally {
+      clearTimeout(timeout)
+    }
   }
 
   useLayoutEffect(() => {
@@ -465,7 +474,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     ;(async () => {
       if (!authenticated) await api('/session')
       if (!active) return
-      refreshMeetings()
+      const picker = refreshMeetings(() => active)
       const pending = canEdit ? pendingCommand() : null
       let target = resumeId
       const saved = pending?.path === '/runs' ? pending.body : canEdit && !target ? rejectedInput() : null
@@ -494,6 +503,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
       const restored = target
         ? await api<Run>('/runs/' + encodeURIComponent(target), undefined, onUnauthorized)
         : null
+      await picker
       if (active) {
         setRun(restored)
         dispatch(setSelectedRunId(restored?.runId ?? null))
@@ -765,7 +775,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
               Новая встреча
             </Button>
           )}
-          {meetings.length > 0 && (
+          {!restoring && meetings.length > 0 && (
             <Select
               className="protocol-picker"
               label="Сохранённые встречи"
@@ -944,7 +954,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
               </FormPanel>
             )}
             <aside className="protocol-guide" aria-label="Справка и недавние встречи">
-              {meetings.length > 0 && (
+              {!restoring && meetings.length > 0 && (
                 <PanelCard className="protocol-guide-card">
                   <SectionHead className="protocol-section-head">
                     <h2>Недавние встречи</h2>
