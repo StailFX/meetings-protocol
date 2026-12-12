@@ -1,13 +1,11 @@
-import { useContext, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { Button, Checkbox, Combobox, DatePicker, Disclosure, Select, TagInput, TextArea, TextField, getTimeZoneOptions } from '@replica/ui'
+import { useContext, useMemo, useEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
 import {
   activeRunKey,
   api,
   ApiError,
-  mutate,
-  pendingCommand,
-  rejectedInput,
-  replay,
+  protocolCommands,
   setApiBaseUrl,
 } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
@@ -61,11 +59,14 @@ import {
 export type { ProtocolMeetingItem }
 
 export type ProtocolContext = {
+  auth?: { role: string; user?: { id: string }; permissions?: readonly string[] } | null
+  onUnauthorized?: () => void
   basePath?: string
   route?: string
   embedded?: boolean
   apiBaseUrl?: string
   flags?: {
+    auth?: boolean
     aiParse?: boolean
   }
   navigate?: (path: string) => void
@@ -190,6 +191,11 @@ function remember(runId: string | null, embedded?: boolean) {
 }
 
 function message(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 429 || error.status === 503)
+      return 'GigaChat сейчас недоступен. Повторите или выберите разбор без модели.'
+    return [error.userMessage, ...Object.values(error.fields ?? {})].join(' ')
+  }
   return error instanceof Error ? error.message : 'Не удалось выполнить запрос.'
 }
 
@@ -267,77 +273,51 @@ function Row({
         </p>
       )}
       <fieldset className="protocol-fields" disabled={disabled || published}>
-        <label className="protocol-title">
-          Формулировка
-          <input
-            value={fields.title}
-            onChange={(e) => change('title', e.target.value)}
-            aria-label="Формулировка"
-          />
-          <small>{origin('title')}</small>
-        </label>
-        <label>
-          Исполнитель
-          <select
-            value={fields.assignee ?? ''}
-            onChange={(e) => change('assignee', e.target.value || null)}
-            aria-label="Исполнитель"
-          >
-            <option value="">Выбрать участника</option>
-            {people.map((person) => (
-              <option key={person}>{person}</option>
-            ))}
-          </select>
-          <small>{origin('assignee')}</small>
-        </label>
-        <label>
-          Срок
-          <input
-            type="date"
-            value={fields.dueDate ?? ''}
-            onChange={(e) => change('dueDate', e.target.value || null)}
-            aria-label="Срок"
-          />
-          <small>{origin('dueDate')}</small>
-        </label>
+        <TextField className="protocol-title" label="Формулировка" hint={origin('title')}
+          disabled={disabled || published} value={fields.title} onValueChange={(v) => change('title', v)} />
+        <Select label="Исполнитель" hint={origin('assignee')} disabled={disabled || published}
+          value={fields.assignee ?? ''} onChange={(v) => change('assignee', v || null)}
+          options={[{ value: '', label: 'Выбрать участника' }, ...people.map(value => ({ value, label: value }))]} />
+        <DatePicker label="Срок" hint={origin('dueDate')} disabled={disabled || published}
+          value={fields.dueDate} onChange={(v) => change('dueDate', v)} clearable />
       </fieldset>
-      <details open={source || undefined} data-segment={action.segmentId}>
-        <summary>Исходная реплика</summary>
+      <div data-segment={action.segmentId}>
+        <Disclosure variant="plain" summary="Исходная реплика" key={String(source)} defaultOpen={source}>
         <QuoteBox className="protocol-quote-box">
           <blockquote>{action.quote}</blockquote>
           {openSource && (
             <p className="protocol-source-jump">
-              <button type="button" className="protocol-link-btn" onClick={openSource}>
+              <Button type="button" variant="ghost" onClick={openSource}>
                 Открыть в транскрипте ↗
-              </button>
+              </Button>
             </p>
           )}
         </QuoteBox>
-      </details>
+      </Disclosure></div>
       <footer>
-        <button
+        <Button
           type="button"
-          className="protocol-secondary"
+          variant="secondary"
           disabled={disabled || published || !dirty || !fields.title.trim()}
           onClick={save}
         >
           Сохранить правки
-        </button>
-        <label className="protocol-select">
-          <input
-            type="checkbox"
-            checked={selected}
-            onChange={select}
-            disabled={disabled || published || dirty || Boolean(missing)}
-          />
-          Выбрать к публикации
-        </label>
+        </Button>
+        <Checkbox label="Выбрать к публикации" checked={selected} onChange={select}
+          disabled={disabled || published || dirty || Boolean(missing)} />
       </footer>
     </ActionCard>
   )
 }
 
 function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, context }: LiveProtocolProps) {
+  const authenticated = Boolean(context?.flags?.auth || context?.auth !== undefined)
+  const role = context?.auth?.role
+  const canEdit = !authenticated || role === 'owner' || role === 'lead'
+  const onUnauthorized = authenticated
+    ? context?.onUnauthorized ?? (() => window.dispatchEvent(new CustomEvent('replica:unauthorized')))
+    : undefined
+  const { pendingCommand, rejectedInput, replay, mutate } = protocolCommands(onUnauthorized, context?.auth?.user?.id)
   const dispatch = useDispatch<AppDispatch>()
   const meetings = useSelector(selectRuns)
   const selectedRunId = useSelector(selectSelectedRunId)
@@ -360,17 +340,15 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
   const locked = useRef(false)
   const [meetingTitle, setMeetingTitle] = useState('')
   const [text, setText] = useState('')
-  const [names, setNames] = useState('')
-  const participants = [
-    ...new Set(
-      names
-        .split(/[,;\n]+/)
-        .map((x) => x.trim())
-        .filter(Boolean),
-    ),
-  ]
+  const [participants, setParticipants] = useState<string[]>([])
   const [meetingDate, setMeetingDate] = useState(initialDate)
   const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow')
+  const zones = useMemo(() => {
+    const options = getTimeZoneOptions(new Date(meetingDate + 'T12:00:00Z'))
+    return options.some(option => option.value === zone) ? options : [{ value: zone, label: zone }, ...options]
+  }, [meetingDate, zone])
+  const missing = !text.trim() ? 'Вставьте расшифровку встречи.'
+    : !participants.length ? 'Укажите хотя бы одного участника.' : ''
   const [drafts, setDrafts] = useState<Drafts>({})
   const [choices, setChoices] = useState<string[]>([])
   const [conflict, setConflict] = useState(false)
@@ -420,16 +398,16 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     setRestoreError(false)
     dispatch(setError(''))
     ;(async () => {
-      await api('/session')
+      if (!authenticated) await api('/session')
       if (!active) return
       refreshMeetings()
-      const pending = pendingCommand()
+      const pending = canEdit ? pendingCommand() : null
       let target = resumeId
-      const saved = pending?.path === '/runs' ? pending.body : !target ? rejectedInput() : null
+      const saved = pending?.path === '/runs' ? pending.body : canEdit && !target ? rejectedInput() : null
       if (saved) {
         if (typeof saved.transcript === 'string') setText(saved.transcript)
         if (typeof saved.meetingTitle === 'string') setMeetingTitle(saved.meetingTitle)
-        if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
+        if (Array.isArray(saved.participants)) setParticipants(saved.participants)
         if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
         if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
         if (saved.mode === 'manual' || saved.mode === 'live') {
@@ -447,7 +425,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
           context.navigate('/protocols/' + encodeURIComponent(target))
         }
       }
-      const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target)) : null
+      const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target), undefined, onUnauthorized) : null
       if (active) {
         setRun(restored)
         dispatch(setSelectedRunId(restored?.runId ?? null))
@@ -461,7 +439,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
             setRun(null)
             dispatch(setSelectedRunId(null))
           } else {
-            setRestoreError(!(err instanceof ApiError && err.code === 'provider_failed' && !resumeId))
+            setRestoreError(!(err instanceof ApiError && (err.code?.startsWith('provider_') || err.status === 429) && !resumeId))
             dispatch(setError(message(err)))
           }
         }
@@ -472,7 +450,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     return () => {
       active = false
     }
-  }, [resumeId, attempt, context?.apiBaseUrl])
+  }, [resumeId, attempt, context?.apiBaseUrl, authenticated, role, context?.auth?.user?.id])
 
   useEffect(() => {
     if (!sourceId || !run || restoring) return
@@ -483,7 +461,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
   }, [sourceId, run?.runId, restoring])
 
   async function perform(task: () => Promise<void>) {
-    if (locked.current) return
+    if (!canEdit || locked.current) return
     locked.current = true
     dispatch(setBusy(true))
     dispatch(clearFeedback())
@@ -492,7 +470,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && run) {
         try {
-          const fresh = await api<Run>(runPath)
+          const fresh = await api<Run>(runPath, undefined, onUnauthorized)
           setRun(fresh)
           setChoices([])
           setConflict(true)
@@ -512,6 +490,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
   }
 
   function start() {
+    if (missing) return
     void perform(async () => {
       if (!participants.length) throw new Error('Укажите хотя бы одного участника.')
       const payload: Record<string, unknown> = {
@@ -662,37 +641,29 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
         </HeroBanner>
         <ActionBar className="protocol-nav" aria-label="Разделы">
           {!context?.embedded && (
-            <a className="protocol-nav-link" href={board} onClick={followBoard}>
+            <Button as="a" variant="secondary" href={board} onClick={followBoard}>
               Открыть доску
-            </a>
+            </Button>
           )}
           {!context?.embedded && (
-            <a className="protocol-nav-link" href={demoUrl}>
+            <Button as="a" variant="secondary" href={demoUrl}>
               Пример протокола
-            </a>
+            </Button>
           )}
-          {(run || (restoreError && resumeId)) && (
-            <button type="button" className="protocol-secondary" disabled={busy} onClick={newMeeting}>
+          {canEdit && (run || (restoreError && resumeId)) && (
+            <Button type="button" variant="secondary" disabled={busy} onClick={newMeeting}>
               Новая встреча
-            </button>
+            </Button>
           )}
           {meetings.length > 0 && (
-            <label className="protocol-picker">
-              <span>Сохранённые встречи</span>
-              <select
-                value={run?.runId ?? selectedRunId ?? ''}
-                onChange={(e) => openMeeting(e.target.value)}
-              >
-                <option value="">Новая расшифровка…</option>
-                {meetings.map((m) => (
-                  <option key={m.runId} value={m.runId}>
-                    {m.title} ({formatMeetingDate(m.meetingDate)})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Select className="protocol-picker" label="Сохранённые встречи" disabled={busy}
+              value={run?.runId ?? selectedRunId ?? ''} onChange={openMeeting}
+              options={[{ value: '', label: 'Новая расшифровка…' }, ...meetings.map(m => ({
+                value: m.runId, label: m.title + ' (' + formatMeetingDate(m.meetingDate) + ')',
+              }))]} />
           )}
         </ActionBar>
+        {!canEdit && <NoticeBanner role="note">Только чтение. Создавать черновики, отвечать агенту и публиковать поручения могут владелец и ведущий.</NoticeBanner>}
         {error && (
           <AlertBanner role="alert" className="protocol-alert">
             {error}
@@ -707,13 +678,13 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
           <ProtocolSkeleton />
         ) : restoreError ? (
           <div className="protocol-retry-box">
-            <button type="button" className="protocol-secondary" onClick={() => setAttempt((n) => n + 1)}>
+            <Button type="button" variant="secondary" onClick={() => setAttempt((n) => n + 1)}>
               Повторить загрузку
-            </button>
+            </Button>
           </div>
         ) : !run ? (
           <StartGrid className="protocol-start-grid">
-            <FormPanel
+            {canEdit && <FormPanel
               className="protocol-start"
               onSubmit={(e) => {
                 e.preventDefault()
@@ -726,76 +697,22 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                   Вставьте текст встречи и укажите участников — черновик поручений появится сразу после разбора.
                 </p>
               </div>
-              {context?.embedded && (
-                <label className="protocol-meeting-title">
-                  Название встречи (необязательно)
-                  <input
-                    disabled={busy}
-                    maxLength={200}
-                    value={meetingTitle}
-                    aria-label="Название встречи (необязательно)"
-                    placeholder="Например: Планёрка по запуску"
-                    onChange={(e) => setMeetingTitle(e.target.value)}
-                  />
-                </label>
-              )}
-              <label className="protocol-transcript-field">
-                Расшифровка
-                <textarea
-                  disabled={busy}
-                  maxLength={60000}
-                  required
-                  rows={8}
-                  value={text}
-                  aria-label="Расшифровка"
-                  placeholder="Например:&#10;Анна: Отправлю клиенту обновлённую смету к пятнице.&#10;Олег: Подготовлю макет баннеров, срок уточним завтра."
-                  onChange={(e) => setText(e.target.value)}
-                />
-              </label>
+              <TextField className="protocol-meeting-title" label="Название встречи (необязательно)" disabled={busy} maxLength={200}
+                value={meetingTitle} placeholder="Например, планёрка по запуску" onValueChange={setMeetingTitle} />
+              <TextArea label="Расшифровка" disabled={busy} maxLength={60000} autosize minRows={6} maxRows={16}
+                value={text} onValueChange={setText}
+                placeholder="Анна: Отправлю клиенту обновлённую смету к пятнице.&#10;Олег: Подготовлю макет баннеров, срок уточним завтра." />
               <div className="protocol-fields">
-                <label>
-                  Дата встречи
-                  <input
-                    disabled={busy}
-                    type="date"
-                    required
-                    value={meetingDate}
-                    onChange={(e) => setMeetingDate(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Часовой пояс
-                  <input disabled={busy} required value={zone} onChange={(e) => setZone(e.target.value)} />
-                </label>
-                <label>
-                  Участники
-                  <input
-                    disabled={busy}
-                    required
-                    value={names}
-                    aria-label="Участники"
-                    aria-describedby="replica-roster-hint"
-                    placeholder="Анна, Олег"
-                    onChange={(e) => setNames(e.target.value)}
-                  />
-                  <small id="replica-roster-hint">
-                    Укажите хотя бы одного участника. Имена разделяйте запятыми.
-                  </small>
-                </label>
-                <label>
-                  Способ разбора
-                  <select
-                    disabled={busy}
-                    value={effectiveMode}
-                    onChange={(e) => {
-                      const nextMode = e.target.value as 'live' | 'manual'
-                      dispatch(setProvider(isAiParseEnabled ? apiModeToProvider(nextMode) : 'deterministic'))
-                    }}
-                  >
-                    {isAiParseEnabled && <option value="live">Авторазбор</option>}
-                    <option value="manual">По репликам</option>
-                  </select>
-                </label>
+                <DatePicker label="Дата встречи" disabled={busy} value={meetingDate} clearable={false}
+                  onChange={v => v && setMeetingDate(v)} />
+                <Combobox label="Часовой пояс" disabled={busy} options={zones} value={zone} onChange={setZone} />
+                <TagInput label="Участники" disabled={busy} value={participants}
+                  onChange={tags => setParticipants([...new Set(tags.flatMap(tag => tag.split(/[;,\n]/)).map(tag => tag.trim()).filter(Boolean))])}
+                  placeholder="Анна, Олег" hint="После имени нажмите Enter или запятую." />
+                <Select label="Способ разбора" disabled={busy} value={effectiveMode}
+                  options={[...(isAiParseEnabled ? [{ value: 'live' as const, label: 'GigaChat' }] : []),
+                    { value: 'manual' as const, label: 'Без модели' }]}
+                  onChange={mode => dispatch(setProvider(apiModeToProvider(mode)))} />
               </div>
               {!isAiParseEnabled && (
                 <FlagNoticeBanner className="protocol-flag-notice" role="note">
@@ -803,11 +720,13 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                 </FlagNoticeBanner>
               )}
               <div className="protocol-start-actions">
-                <button className="protocol-primary" disabled={busy || !text.trim() || !participants.length}>
-                  {busy ? 'Создаём черновик…' : 'Создать черновик'}
-                </button>
+                <Button type="submit" variant="primary" loading={busy} disabled={busy || Boolean(missing)}
+                  aria-describedby="protocol-start-hint">Создать черновик</Button>
+                <span id="protocol-start-hint" role="status">{busy
+                  ? effectiveMode === 'live' ? 'GigaChat ищет поручения…' : 'Разбираем реплики…'
+                  : missing}</span>
               </div>
-            </FormPanel>
+            </FormPanel>}
             <aside className="protocol-guide" aria-label="Справка и недавние встречи">
               {meetings.length > 0 && (
                 <PanelCard className="protocol-guide-card">
@@ -818,7 +737,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                   <ul className="protocol-recent-list">
                     {meetings.slice(0, 5).map((m) => (
                       <li key={m.runId}>
-                        <button
+                        <Button
                           type="button"
                           className="protocol-recent-item"
                           disabled={busy}
@@ -835,7 +754,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                               </span>
                             )}
                           </span>
-                        </button>
+                        </Button>
                       </li>
                     ))}
                   </ul>
@@ -876,7 +795,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                   action={action}
                   people={run.participants}
                   draft={drafts[action.id]}
-                  disabled={busy}
+                  disabled={busy || !canEdit}
                   source={sourceId === action.segmentId}
                   conflict={conflict}
                   selected={selected.includes(action.id)}
@@ -898,14 +817,14 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                 />
               ))}
               <PublishBar className="protocol-publish-bar">
-                <button
-                  className="protocol-primary"
+                <Button
+                  variant="primary"
                   type="button"
-                  disabled={busy || !selected.length}
+                  disabled={!canEdit || busy || !selected.length}
                   onClick={publish}
                 >
                   Опубликовать выбранные
-                </button>
+                </Button>
                 {selected.length > 0 && (
                   <span className="protocol-publish-hint">Выбрано: {selected.length}</span>
                 )}
@@ -925,12 +844,12 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                   {group.rows.map((item, i) => (
                     <SidebarNoteCard className="protocol-note" key={i}>
                       <p>{item.text}</p>
-                      <details data-segment={item.segmentId} open={sourceId === item.segmentId || undefined}>
-                        <summary>Исходная реплика</summary>
+                      <div data-segment={item.segmentId}>
+                        <Disclosure variant="plain" summary="Исходная реплика" key={String(sourceId === item.segmentId)} defaultOpen={sourceId === item.segmentId}>
                         <QuoteBox className="protocol-quote-box">
                           <blockquote>{run.segments.find((s) => s.id === item.segmentId)?.text}</blockquote>
                         </QuoteBox>
-                      </details>
+                      </Disclosure></div>
                     </SidebarNoteCard>
                   ))}
                 </section>
