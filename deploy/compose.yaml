@@ -42,15 +42,18 @@ services:
       REPLICA_CLAIM_TEAM: ${REPLICA_CLAIM_TEAM:-}
       REPLICA_INVITE_BASE_URL: ${REPLICA_INVITE_BASE_URL:-}
       REPLICA_TRUST_PROXY: ${REPLICA_TRUST_PROXY:-0}
+      REPLICA_AUDIO_DIR: /data/audio
+      REPLICA_ASR_URL: ${REPLICA_ASR_URL:-}
       GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
       SBER_CA_BUNDLE: /app/ca.crt
     command: [python, -m, uvicorn, stage:create_app, --factory, --host, 0.0.0.0, --port, '8000', --no-access-log]
     volumes:
       - ./release:/app:ro
       - deps:/deps:ro
+      - ./audio:/data/audio
     ports:
       - '127.0.0.1:18787:8000'
-    networks: [database, egress]
+    networks: [database, egress, speech]
     depends_on:
       db:
         condition: service_healthy
@@ -60,6 +63,29 @@ services:
     cap_drop: [ALL]
     mem_limit: 512m
     cpus: 0.50
+    pids_limit: 128
+  asr:
+    profiles: [audio]
+    image: replica-asr:v130
+    build: ../asr
+    init: true
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro
+      - ./audio:/data/audio:ro
+      - ./asr-work:/work
+    environment:
+      ASR_WORK_DIR: /work
+      ASR_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      HOME: /tmp
+    networks: [speech]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 2048m
+    cpus: 1.0
     pids_limit: 128
   deps:
     image: python:3.12-slim
@@ -74,6 +100,8 @@ services:
     pids_limit: 128
 
 networks:
+  speech:
+    internal: true
   database:
     internal: true
   egress:

@@ -53,8 +53,9 @@ class Segment(StrictModel):
 class Transcript(StrictModel):
     schemaVersion: Literal[1]
     normalizerVersion: Literal[1]
-    sourceKind: Literal["text", "txt", "glossa-json"]
-    timingOrigin: Literal["unknown"] | None
+    sourceKind: Literal["text", "txt", "glossa-json", "asr-json"]
+    # asr-json: words timed by the Replica ASR service from the start of the audio file.
+    timingOrigin: Literal["unknown", "audio-start"] | None
     original: str = Field(min_length=1, max_length=2 * 1024 * 1024)
     words: list[Word] = Field(max_length=100_000)
     segments: list[Segment] = Field(min_length=1, max_length=20_000)
@@ -68,7 +69,7 @@ class Transcript(StrictModel):
             for i, s in enumerate(self.segments)
         ):
             raise ValueError("Нарушена последовательность реплик.")
-        if self.sourceKind == "glossa-json":
+        if self.sourceKind in ("glossa-json", "asr-json"):
             self.check_glossa()
         else:
             if self.words or self.timingOrigin is not None:
@@ -100,7 +101,8 @@ class Transcript(StrictModel):
             not isinstance(raw_words, list)
             or not self.words
             or len(raw_words) != len(self.words)
-            or self.timingOrigin != "unknown"
+            or self.timingOrigin
+            != ("audio-start" if self.sourceKind == "asr-json" else "unknown")
         ):
             raise ValueError("Число слов не совпадает с исходником Glossa.")
         previous = 0

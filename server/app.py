@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth
+from . import auth, transcription
 from . import imported_meetings as imports
 from .auth import CONTRIBUTORS, WRITERS, Member, current_member, require_role
 from .store import FlowError, Store, phase, uid
@@ -600,6 +600,7 @@ def create_app(path=None):
                     ))
             if (
                 request.method != "DELETE"
+                and request.url.path != "/api/transcriptions"
                 and request.headers.get("content-type", "").split(";")[0]
                 != "application/json"
             ):
@@ -691,6 +692,11 @@ def create_app(path=None):
     readers = Depends(current_member)
     writers = Depends(require_role(*WRITERS))
     contributors = Depends(require_role(*CONTRIBUTORS))
+
+    def audio_owner(member: Member = writers):
+        return member.owner
+
+    app.include_router(transcription.build_router(store, audio_owner))
 
     def team_members(member: Member):
         return None if member.legacy else app.state.auth.members(member.team_id)
