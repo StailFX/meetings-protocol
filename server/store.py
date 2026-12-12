@@ -411,7 +411,11 @@ class Store:
                     raise FlowError(409, "Поручение больше не ожидает ответа.")
                 task["assignmentState"] = next_state
             elif next_status is not None:
-                allowed_next = {"todo": "in_progress", "in_progress": "done"}
+                allowed_next = {
+                    "todo": "in_progress",
+                    "in_progress": "done",
+                    "done": "in_progress",
+                }
                 if (
                     task.get("assignmentState") in ("pending", "rejected")
                     or allowed_next.get(task.get("status")) != next_status
