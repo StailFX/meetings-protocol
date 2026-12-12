@@ -102,7 +102,9 @@ function client(baseUrl: string, onUnauthorized?: () => void, renew = false, for
 }
 
 async function fetchSession(baseUrl: string, force: boolean) {
-  const value = await client(baseUrl, undefined, false, force).get<{ ok: boolean; sessionToken?: string }>('/session')
+  const value = await client(baseUrl, undefined, false, force).get<{ ok: boolean; sessionToken?: string }>(
+    '/session',
+  )
   if (!value?.ok) throw new ApiError({ kind: 'bad_response' })
   if (value.sessionToken) writeSessionToken(value.sessionToken)
   sessionReadyForBase = baseUrl
@@ -128,7 +130,7 @@ export async function ensureSession(force = false): Promise<string | null> {
 export async function api<T>(path: string, body?: object, onUnauthorized?: () => void): Promise<T> {
   const baseUrl = resolveApiBaseUrl()
   if (!onUnauthorized) {
-    if (path === '/session') return await fetchSession(baseUrl, false) as T
+    if (path === '/session') return (await fetchSession(baseUrl, false)) as T
     if (sessionReadyForBase !== baseUrl && !readSessionToken()) await ensureSession()
   }
   const http = client(baseUrl, onUnauthorized, !onUnauthorized && !body)
@@ -178,7 +180,11 @@ export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
       if (pendingCommand()?.requestId === command.requestId) sessionStorage.removeItem(pendingKey)
     }
     try {
-      const result = await api<T>(command.path, { ...command.body, requestId: command.requestId }, onUnauthorized)
+      const result = await api<T>(
+        command.path,
+        { ...command.body, requestId: command.requestId },
+        onUnauthorized,
+      )
       if (command.path === '/runs') {
         const run = result as Run
         localStorage.setItem(activeRunKey, run.runId)

@@ -70,13 +70,30 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
       </header>
       {question && <p className="protocol-question">{question}</p>}
       <div className="protocol-fields">
-        <TextField className="protocol-title" label="Формулировка" hint={origin(title, proposal.title)}
-          value={title} onValueChange={setTitle} />
-        <Select label="Исполнитель" hint={origin(assignee, proposal.assignee)}
-          value={assignee} onChange={setAssignee}
-          options={[{ value: '', label: 'Выбрать участника' }, ...participants.map(value => ({ value, label: value }))]} />
-        <DatePicker label="Срок" hint={origin(dueDate, proposal.dueDate)}
-          value={dueDate} onChange={v => setDueDate(v ?? '')} clearable />
+        <TextField
+          className="protocol-title"
+          label="Формулировка"
+          hint={origin(title, proposal.title)}
+          value={title}
+          onValueChange={setTitle}
+        />
+        <Select
+          label="Исполнитель"
+          hint={origin(assignee, proposal.assignee)}
+          value={assignee}
+          onChange={setAssignee}
+          options={[
+            { value: '', label: 'Выбрать участника' },
+            ...participants.map((value) => ({ value, label: value })),
+          ]}
+        />
+        <DatePicker
+          label="Срок"
+          hint={origin(dueDate, proposal.dueDate)}
+          value={dueDate}
+          onChange={(v) => setDueDate(v ?? '')}
+          clearable
+        />
       </div>
       <Evidence segmentId={proposal.segmentId} />
     </ActionCard>
@@ -96,7 +113,8 @@ export default function Screen() {
           <HeroWave />
         </HeroBanner>
         <p className="protocol-demo-note">
-          Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления экрана.
+          Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления
+          экрана.
         </p>
         <ProtocolLayout className="protocol-layout">
           <section className="protocol-actions-col">
