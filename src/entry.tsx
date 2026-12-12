@@ -2,6 +2,7 @@
 import { useEffect, useState, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Provider } from 'react-redux'
+import { Button } from '@replica/ui'
 import Screen from './Screen'
 import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from './LiveProtocol'
 import { api, setApiBaseUrl } from './protocolApi'
@@ -54,7 +55,7 @@ function ProtocolApp({
       <Provider store={activeStore}>
         {demo ? (
           <>
-            <a href={location.pathname}>Вернуться к протоколу</a>
+            <Button as="a" variant="secondary" href={location.pathname}>Вернуться к протоколу</Button>
             <Screen />
           </>
         ) : (

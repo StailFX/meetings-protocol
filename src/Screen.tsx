@@ -1,3 +1,4 @@
+import { DatePicker, Disclosure, Select, TextField } from '@replica/ui'
 import { useId, useState } from 'react'
 import sample from '../fixtures/gigachat_sample.json'
 import {
@@ -24,12 +25,11 @@ function Evidence({ segmentId }: { segmentId: string }) {
   const segment = sample.segments.find((item) => item.id === segmentId)
   if (!segment) return <p>Источник недоступен</p>
   return (
-    <details>
-      <summary>Исходная реплика · {segment.speaker}</summary>
+    <Disclosure variant="plain" summary={`Исходная реплика · ${segment.speaker}`}>
       <QuoteBox className="protocol-quote-box">
         <blockquote>{segment.text}</blockquote>
       </QuoteBox>
-    </details>
+    </Disclosure>
   )
 }
 
@@ -70,26 +70,30 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
       </header>
       {question && <p className="protocol-question">{question}</p>}
       <div className="protocol-fields">
-        <div className="protocol-title">
-          <label htmlFor={id + '-title'}>Формулировка</label>
-          <input id={id + '-title'} value={title} onChange={(event) => setTitle(event.target.value)} />
-          <small>{origin(title, proposal.title)}</small>
-        </div>
-        <div>
-          <label htmlFor={id + '-assignee'}>Исполнитель</label>
-          <select id={id + '-assignee'} value={assignee} onChange={(event) => setAssignee(event.target.value)}>
-            <option value="">Выбрать участника</option>
-            {participants.map((person) => (
-              <option key={person}>{person}</option>
-            ))}
-          </select>
-          <small>{origin(assignee, proposal.assignee)}</small>
-        </div>
-        <div>
-          <label htmlFor={id + '-due'}>Срок</label>
-          <input type="date" id={id + '-due'} value={dueDate} onChange={(event) => setDueDate(event.target.value)} />
-          <small>{origin(dueDate, proposal.dueDate)}</small>
-        </div>
+        <TextField
+          className="protocol-title"
+          label="Формулировка"
+          hint={origin(title, proposal.title)}
+          value={title}
+          onValueChange={setTitle}
+        />
+        <Select
+          label="Исполнитель"
+          hint={origin(assignee, proposal.assignee)}
+          value={assignee}
+          onChange={setAssignee}
+          options={[
+            { value: '', label: 'Выбрать участника' },
+            ...participants.map((value) => ({ value, label: value })),
+          ]}
+        />
+        <DatePicker
+          label="Срок"
+          hint={origin(dueDate, proposal.dueDate)}
+          value={dueDate}
+          onChange={(v) => setDueDate(v ?? '')}
+          clearable
+        />
       </div>
       <Evidence segmentId={proposal.segmentId} />
     </ActionCard>
@@ -109,7 +113,8 @@ export default function Screen() {
           <HeroWave />
         </HeroBanner>
         <p className="protocol-demo-note">
-          Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления экрана.
+          Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления
+          экрана.
         </p>
         <ProtocolLayout className="protocol-layout">
           <section className="protocol-actions-col">

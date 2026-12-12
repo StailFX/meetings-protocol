@@ -1,8 +1,13 @@
 /** @jest-environment jsdom */
+beforeEach(() => {
+  jest.useFakeTimers()
+  jest.setSystemTime(new Date('2026-12-11T12:00:00Z'))
+})
+afterEach(() => jest.useRealTimers())
 const React = require('react')
 Object.defineProperty(global, 'crypto', { value: require('node:crypto').webcrypto, configurable: true })
 global.TextEncoder = require('node:util').TextEncoder
-const { render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
+const { act, render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
 const LiveProtocol = require('../src/LiveProtocol').default
 const { setApiBaseUrl, sessionTokenKey } = require('../src/protocolApi')
 
@@ -43,7 +48,7 @@ const base = {
   openQuestions: [],
 }
 function response(data, status = 200) {
-  return { ok: status < 400, status, json: async () => data }
+  return { ok: status < 400, status, text: async () => JSON.stringify(data), headers: { get: () => null } }
 }
 beforeEach(() => {
   localStorage.clear()
@@ -92,19 +97,23 @@ test('creates a manual run, saves one answer, restores the server revision and p
     target: { value: 'Отправить смету.\nПодготовить макет.' },
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
-  fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByLabelText('Способ разбора'))
+  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   let card = within((await screen.findAllByRole('article'))[0])
-  fireEvent.change(card.getByLabelText('Исполнитель'), { target: { value: 'Анна' } })
-  fireEvent.change(card.getByLabelText('Срок'), { target: { value: '2026-12-15' } })
+  fireEvent.click(card.getByLabelText('Исполнитель'))
+  fireEvent.click(screen.getByRole('option', { name: /Анна/ }))
+  fireEvent.click(card.getByLabelText('Срок'))
+  fireEvent.click(screen.getByRole('gridcell', { name: /15 декабря 2026/ }))
   fireEvent.click(card.getByRole('button', { name: 'Сохранить правки' }))
   await card.findByText('Готово к публикации')
   ui.unmount()
   render(React.createElement(LiveProtocol))
   const cards = await screen.findAllByRole('article')
   card = within(cards[0])
-  expect(card.getByLabelText('Срок').value).toBe('2026-12-15')
-  expect(within(cards[1]).getByRole('checkbox').disabled).toBe(true)
+  expect(card.getByLabelText('Срок').textContent).toBe('15 декабря 2026')
+  expect(within(cards[1]).getByRole('checkbox').getAttribute('aria-disabled')).toBe('true')
   fireEvent.click(card.getByRole('checkbox'))
   fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
   await card.findByText('Опубликовано')
@@ -132,7 +141,8 @@ test('keeps unsaved input on revision conflict and shows current server values',
   })
   render(React.createElement(LiveProtocol))
   const card = within((await screen.findAllByRole('article'))[0])
-  expect(card.getByText('Отправить смету.').closest('details').open).toBe(true)
+  expect(card.getByRole('button', { name: 'Исходная реплика' }).getAttribute('aria-expanded')).toBe('true')
+  expect(card.getByText('Отправить смету.')).toBeTruthy()
   fireEvent.change(card.getByLabelText('Формулировка'), { target: { value: 'Моя версия' } })
   fireEvent.click(card.getByRole('button', { name: 'Сохранить правки' }))
   await waitFor(() => expect(card.getByText(/^Сейчас на сервере: Версия коллеги/)).toBeTruthy())
@@ -151,11 +161,13 @@ test('replays a lost creation receipt on reload, then resumes through GET on the
   let ui = render(React.createElement(LiveProtocol))
   fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Первое поручение' } })
   const submit = screen.getByRole('button', { name: 'Создать черновик' })
-  expect(submit.disabled).toBe(true)
+  expect(submit.getAttribute('aria-disabled')).toBe('true')
   expect(screen.getByText(/Укажите хотя бы одного участника/)).toBeTruthy()
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: ' , ; ' } })
-  expect(submit.disabled).toBe(true)
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  expect(submit.getAttribute('aria-disabled')).toBe('true')
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(submit)
   await screen.findByRole('alert')
   ui.unmount()
@@ -174,36 +186,41 @@ test('drops a definitively rejected creation and does not resubmit it on reload'
   fetch.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     posts++
-    return response({ detail: 'Неверные поля' }, 422)
+    return response({ detail: 'Неверные поля', fields: { transcript: 'Добавьте реплику.' } }, 422)
   })
   const ui = render(React.createElement(LiveProtocol))
   fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   expect((await screen.findByRole('alert')).textContent).toContain('Неверные поля')
+  expect(screen.getByLabelText('Расшифровка').getAttribute('aria-invalid')).toBe('true')
+  expect(screen.getByText('Добавьте реплику.')).toBeTruthy()
   ui.unmount()
   render(React.createElement(LiveProtocol))
   await screen.findByLabelText('Расшифровка')
   expect(posts).toBe(1)
 })
 
-test('allows an explicit manual submission after the live provider rejects a run', async () => {
+test.each([429, 503])('allows manual submission after provider error %s', async status => {
   fetch.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (JSON.parse(options.body).mode === 'live')
-      return response({ detail: 'Провайдер недоступен', code: 'provider_failed' }, 503)
+      return response({ detail: 'Провайдер недоступен', code: 'provider_failed' }, status)
     return response(base)
   })
   const first = render(React.createElement(LiveProtocol))
   fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
-  expect((await screen.findByRole('alert')).textContent).toContain('Провайдер недоступен')
+  expect((await screen.findByRole('alert')).textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
   first.unmount()
   render(React.createElement(LiveProtocol))
   expect((await screen.findByLabelText('Расшифровка')).value).toBe('Текст встречи')
-  expect(screen.getByLabelText('Участники').value).toBe('Олег')
-  fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
+  expect(screen.getByText('Олег')).toBeTruthy()
+  fireEvent.click(screen.getByLabelText('Способ разбора'))
+  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
 })
@@ -249,7 +266,9 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   )
   fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
-  fireEvent.change(screen.getByLabelText('Способ разбора'), { target: { value: 'manual' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByLabelText('Способ разбора'))
+  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
 
@@ -260,7 +279,8 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   expect(postCall.options.credentials).toBe('include')
   expect(postCall.options.headers['X-Replica-Session']).toBe(token1)
 
-  fireEvent.change(screen.getByLabelText('Сохранённые встречи'), { target: { value: 'run2' } })
+  fireEvent.click(screen.getByLabelText('Сохранённые встречи'))
+  fireEvent.click(screen.getByRole('option', { name: /Вторая встреча/ }))
   await screen.findByRole('heading', { name: 'Вторая встреча' })
   expect(navigated).toEqual(['/protocols/run1', '/protocols/run2'])
   expect(getRunCalls).toBe(2)
@@ -302,7 +322,8 @@ test('standalone mode loads saved meetings into the picker and honors boardUrl',
   )
   const picker = await screen.findByLabelText('Сохранённые встречи')
   expect(screen.getByRole('link', { name: 'Открыть доску' }).getAttribute('href')).toBe('/meetings-board')
-  fireEvent.change(picker, { target: { value: 'demo-run-m1' } })
+  fireEvent.click(picker)
+  fireEvent.click(screen.getByRole('option', { name: /Планёрка/ }))
   await screen.findByRole('heading', { name: 'Планёрка по смете' })
   expect(window.location.search).toBe('?runId=demo-run-m1')
 })
@@ -342,9 +363,11 @@ test('formats Russian hero metadata without AI jargon and opens a recent meeting
     }),
   )
   const modeSelect = await screen.findByLabelText('Способ разбора')
-  const optionLabels = Array.from(modeSelect.options).map((o) => o.textContent)
-  expect(optionLabels).toEqual(['Авторазбор', 'По репликам'])
-  expect(document.body.textContent).not.toMatch(/GigaChat|Ручной разбор/)
+  fireEvent.click(modeSelect)
+  const optionLabels = screen.getAllByRole('option').map((o) => o.textContent)
+  expect(optionLabels).toEqual(['GigaChat', 'Без модели'])
+  fireEvent.keyDown(modeSelect, { key: 'Escape' })
+  expect(document.body.textContent).not.toMatch(/Ручной разбор/)
   expect(screen.getByText('Как это работает')).toBeTruthy()
 
   const recentBtn = await screen.findByRole('button', { name: /Планёрка по смете/ })
@@ -392,21 +415,24 @@ test('aiParseEnabled={false} forces deterministic mode, shows Russian notice wit
   )
 
   const modeSelect = await screen.findByLabelText('Способ разбора')
-  expect(modeSelect.value).toBe('manual')
-  expect(Array.from(modeSelect.options).map((o) => o.textContent)).toEqual(['По репликам'])
+  expect(modeSelect.textContent).toBe('Без модели')
+  fireEvent.click(modeSelect)
+  expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Без модели'])
   expect(
     screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
   ).toBeTruthy()
   expect(document.body.textContent).not.toMatch(/GigaChat|PostgreSQL|IndexedDB/)
   expect(container.querySelectorAll('main').length).toBe(1)
 
-  fireEvent.change(modeSelect, { target: { value: 'live' } })
-  expect(modeSelect.value).toBe('manual')
+  expect(screen.queryByRole('option', { name: 'GigaChat' })).toBeNull()
+  fireEvent.keyDown(modeSelect, { key: 'Escape' })
+  expect(modeSelect.textContent).toBe('Без модели')
   expect(selectProvider(store.getState())).toBe('deterministic')
   expect(selectAiParseEnabled(store.getState())).toBe(false)
 
   fireEvent.change(screen.getByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
 
@@ -436,4 +462,59 @@ test('embedded context renders section with zero nested main elements and honors
   expect(
     screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
   ).toBeTruthy()
+})
+
+test('meeting date is keyboard accessible and required fields explain disabled submission', async () => {
+  fetch.mockResolvedValue(response({ ok: true }))
+  render(React.createElement(LiveProtocol))
+  const date = await screen.findByLabelText('Дата встречи')
+  expect(screen.getByText("Вставьте расшифровку встречи.")).toBeTruthy()
+  fireEvent.click(date)
+  const grid = screen.getByRole('grid')
+  expect(within(grid).getAllByRole('columnheader')[0].textContent.toLowerCase()).toBe('пн')
+  fireEvent.keyDown(grid, { key: 'ArrowRight' })
+  fireEvent.keyDown(grid, { key: 'Enter' })
+  expect(date.textContent).toBe('12 декабря 2026')
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test.each(['viewer', 'member', 'owner', 'lead'])('%s permissions apply to saved drafts', async role => {
+  fetch.mockResolvedValue(response(base))
+  render(React.createElement(LiveProtocol, { context: { auth: { role }, route: '/protocols/run1' } }))
+  const card = within((await screen.findAllByRole('article'))[0])
+  const readOnly = ['viewer', 'member'].includes(role)
+  expect(card.getByLabelText('Формулировка').disabled).toBe(readOnly)
+  expect(Boolean(screen.queryByText(/Только чтение/))).toBe(readOnly)
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test('authenticated 401 delegates to host without an anonymous request', async () => {
+  fetch.mockResolvedValue(response({}, 401))
+  const onUnauthorized = jest.fn()
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'owner' }, route: '/protocols/run1', onUnauthorized } }))
+  await screen.findByRole('alert')
+  expect(onUnauthorized).toHaveBeenCalledTimes(1)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(fetch.mock.calls[0][0]).toBe('/api/runs/run1')
+})
+
+test('timeout preserves input and reports a safe error after showing progress', async () => {
+  let reject
+  fetch.mockImplementation(() => new Promise((_, fail) => { reject = fail }))
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  const transcript = await screen.findByLabelText('Расшифровка')
+  fireEvent.change(transcript, { target: { value: 'Смета' } })
+  const tags = screen.getByLabelText('Участники')
+  fireEvent.change(tags, { target: { value: 'Анна' } })
+  fireEvent.keyDown(tags, { key: 'Enter' })
+  const button = screen.getByRole('button', { name: 'Создать черновик' })
+  fireEvent.click(button)
+  expect(button.getAttribute('aria-busy')).toBe('true')
+  expect(screen.getByText(/GigaChat ищет поручения/)).toBeTruthy()
+  act(() => jest.advanceTimersByTime(5000))
+  expect(screen.getByText('Ждём черновик от сервиса…')).toBeTruthy()
+  reject(new DOMException('internal upstream message', 'TimeoutError'))
+  expect((await screen.findByRole('alert')).textContent).toContain('Сервер не ответил вовремя')
+  expect(transcript.value).toBe('Смета')
+  expect(button.hasAttribute('aria-busy')).toBe(false)
 })
