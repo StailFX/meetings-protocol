@@ -1,10 +1,18 @@
 /// <reference types="vite/client" />
-import type { ComponentType } from 'react'
+import { useEffect, useState, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { Provider } from 'react-redux'
 import Screen from './Screen'
 import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from './LiveProtocol'
-import { api } from './protocolApi'
-import styles from './protocol.css?inline'
+import { api, setApiBaseUrl } from './protocolApi'
+import {
+  getDefaultBrojsRuntime,
+  loadBrojsRuntime,
+  resolveBooleanFeature,
+  type BrojsRuntimeConfig,
+} from './brojsRuntime'
+import { createProtocolStore, type ProtocolStore } from './store'
+import { ProtocolEmotionProvider } from './theme'
 
 export const contractVersion = 1 as const
 
@@ -20,28 +28,82 @@ function resolveBoardUrl(): string | undefined {
   return undefined
 }
 
-function ProtocolApp({ context }: { context?: ProtocolContext }) {
+function ProtocolApp({
+  context,
+  boardUrl,
+  aiParseEnabled,
+  store,
+}: {
+  context?: ProtocolContext
+  boardUrl?: string
+  aiParseEnabled?: boolean
+  store?: ProtocolStore
+}) {
   const demo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === '1'
+  const search = typeof location !== 'undefined' ? location.search : ''
+  const resolvedAiParse =
+    aiParseEnabled ??
+    (context?.embedded
+      ? (context.flags?.aiParse ?? true)
+      : resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true))
+  const [localStore] = useState(() => store ?? createProtocolStore({ aiParseEnabled: resolvedAiParse }))
+  const activeStore = store ?? localStore
+
   return (
-    <>
-      <style>{styles}</style>
-      {demo ? (
-        <>
-          <a href={location.pathname}>Вернуться к протоколу</a>
-          <Screen />
-        </>
-      ) : (
-        <LiveProtocol boardUrl={resolveBoardUrl()} context={context} />
-      )}
-    </>
+    <ProtocolEmotionProvider>
+      <Provider store={activeStore}>
+        {demo ? (
+          <>
+            <a href={location.pathname}>Вернуться к протоколу</a>
+            <Screen />
+          </>
+        ) : (
+          <LiveProtocol
+            boardUrl={boardUrl ?? resolveBoardUrl()}
+            aiParseEnabled={resolvedAiParse}
+            context={context}
+          />
+        )}
+      </Provider>
+    </ProtocolEmotionProvider>
   )
 }
 
-function StandaloneProtocol() {
+function StandaloneProtocol({
+  runtime,
+  store,
+}: {
+  runtime?: BrojsRuntimeConfig
+  store?: ProtocolStore
+}) {
+  const [resolvedRuntime, setResolvedRuntime] = useState<BrojsRuntimeConfig | undefined>(runtime)
+
+  useEffect(() => {
+    if (runtime) {
+      setResolvedRuntime(runtime)
+      return
+    }
+    let active = true
+    void loadBrojsRuntime().then((loaded) => {
+      if (active) setResolvedRuntime(loaded)
+    })
+    return () => {
+      active = false
+    }
+  }, [runtime])
+
+  const effective = resolvedRuntime ?? getDefaultBrojsRuntime()
+  const effectiveBoardUrl = import.meta.env.VITE_BOARD_URL || effective.boardHref
+
   return (
     <ProtocolApp
+      store={store}
+      boardUrl={effectiveBoardUrl}
+      aiParseEnabled={effective.aiParseEnabled}
       context={{
         basePath: '/meetings-protocol',
+        apiBaseUrl: effective.apiBaseUrl,
+        flags: { aiParse: effective.aiParseEnabled },
         services: standaloneServices,
       }}
     />
@@ -51,6 +113,7 @@ function StandaloneProtocol() {
 export default { default: StandaloneProtocol }
 
 let standaloneRoot: Root | undefined
+let standaloneGeneration = 0
 
 function isElement(value: unknown): value is HTMLElement {
   return (
@@ -68,19 +131,44 @@ export function mount(
   arg2?: ProtocolContext | HTMLElement,
 ): { unmount: () => void } | void {
   if (isElement(arg1)) {
+    const context = arg2 as ProtocolContext | undefined
+    const search = typeof location !== 'undefined' ? location.search : ''
+    const aiParseEnabled = context?.embedded
+      ? (context.flags?.aiParse ?? true)
+      : resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
+    const store = createProtocolStore({ aiParseEnabled })
     const root = createRoot(arg1)
-    root.render(<ProtocolApp context={arg2 as ProtocolContext | undefined} />)
+    root.render(<ProtocolApp context={context} aiParseEnabled={aiParseEnabled} store={store} />)
     return { unmount: () => root.unmount() }
   }
   const element = arg2 as HTMLElement | undefined
   if (!isElement(element)) return
   const Component = typeof arg1 === 'function' ? arg1 : StandaloneProtocol
   unmount()
-  standaloneRoot = createRoot(element)
-  standaloneRoot.render(<Component />)
+  const generation = ++standaloneGeneration
+  const root = createRoot(element)
+  standaloneRoot = root
+  if (Component === StandaloneProtocol) {
+    void loadBrojsRuntime().then((runtime) => {
+      if (generation !== standaloneGeneration || standaloneRoot !== root) return
+      setApiBaseUrl(runtime.apiBaseUrl)
+      const store = createProtocolStore({ aiParseEnabled: runtime.aiParseEnabled })
+      root.render(<StandaloneProtocol runtime={runtime} store={store} />)
+    })
+    return
+  }
+  const store = createProtocolStore()
+  root.render(
+    <ProtocolEmotionProvider>
+      <Provider store={store}>
+        <Component />
+      </Provider>
+    </ProtocolEmotionProvider>,
+  )
 }
 
 export function unmount() {
+  standaloneGeneration += 1
   standaloneRoot?.unmount()
   standaloneRoot = undefined
 }

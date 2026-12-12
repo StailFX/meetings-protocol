@@ -1,0 +1,464 @@
+import { keyframes } from '@emotion/react'
+import styled from '@emotion/styled'
+import { resolveTheme } from './theme'
+
+const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
+
+const ignoreTransientProps = {
+  shouldForwardProp: (prop: string) => prop !== 'as' && !prop.startsWith('$'),
+}
+
+export const protocolFadeUp = keyframes`
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+`
+
+export const protocolWave = keyframes`
+  0%, 100% {
+    transform: scaleY(0.76);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 0.98;
+  }
+`
+
+export const protocolShimmer = keyframes`
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+`
+
+export const ProtocolSurface = styled('main', ignoreTransientProps)<{ $embedded?: boolean }>`
+  background: ${({ theme, $embedded }) => ($embedded ? 'transparent' : resolveTheme(theme).bg)};
+  color: ${({ theme }) => resolveTheme(theme).ink};
+  font: 15px/1.55 ${({ theme }) => resolveTheme(theme).fontFamily};
+  padding: ${({ $embedded }) => ($embedded ? '0' : 'clamp(14px, 3vw, 40px)')};
+  -webkit-font-smoothing: antialiased;
+`
+
+export const ProtocolPage = styled('div', ignoreTransientProps)<{ $embedded?: boolean }>`
+  max-width: ${({ $embedded }) => ($embedded ? 'none' : '1180px')};
+  margin: 0 auto;
+`
+
+export const HeroBanner = styled.header`
+  position: relative;
+  overflow: hidden;
+  padding: clamp(22px, 3vw, 34px) clamp(22px, 3.2vw, 36px);
+  border-radius: 18px;
+  background: linear-gradient(155deg, #0d332c 0%, #13463c 60%, #195549 100%);
+  color: ${({ theme }) => resolveTheme(theme).surface};
+  box-shadow: 0 2px 6px rgba(13, 51, 44, 0.14), 0 12px 30px rgba(13, 51, 44, 0.12);
+
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 58% 92% at 92% 8%, rgba(196, 232, 138, 0.22), transparent 68%);
+    pointer-events: none;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  @media (max-width: 560px) {
+    padding: 20px 18px;
+    border-radius: 15px;
+  }
+`
+
+export const HeroBody = styled.div`
+  position: relative;
+  z-index: 1;
+  max-width: 72%;
+
+  @media (max-width: 560px) {
+    max-width: 100%;
+  }
+`
+
+export const HeroEyebrow = styled.p`
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #c4e6b7;
+  margin-bottom: 0.4rem !important;
+`
+
+export const HeroMeta = styled.p`
+  margin-top: 0.65rem !important;
+  color: #d7ecdf;
+  font-size: 0.92rem;
+  line-height: 1.45;
+`
+
+const HeroWaveTrack = styled.div`
+  position: absolute;
+  right: 3.5%;
+  top: 10%;
+  height: 80%;
+  width: 22%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  color: #b9df87;
+  pointer-events: none;
+  z-index: 1;
+
+  @media (max-width: 560px) {
+    display: none;
+  }
+`
+
+const HeroWaveBar = styled.i`
+  display: block;
+  width: 4px;
+  flex: 0 0 4px;
+  border-radius: 99px;
+  background: currentColor;
+  transform-origin: center;
+  animation: ${protocolWave} 3.4s ease-in-out infinite;
+`
+
+export function HeroWave() {
+  return (
+    <HeroWaveTrack className="protocol-wave" aria-hidden="true">
+      {waveHeights.map((height, idx) => (
+        <HeroWaveBar
+          key={idx}
+          style={{
+            height: `${height}%`,
+            animationDelay: `${(idx * 0.14).toFixed(2)}s`,
+          }}
+        />
+      ))}
+    </HeroWaveTrack>
+  )
+}
+
+export const ActionBar = styled.nav`
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem 0.85rem;
+  margin: 1.15rem 0 1.25rem;
+
+  &:empty {
+    display: none;
+  }
+`
+
+export const AlertBanner = styled.p`
+  margin: 0 0 1rem;
+  padding: 0.8rem 1rem;
+  border-radius: 12px;
+  border: 1px solid #f0c9ba;
+  border-left: 4px solid ${({ theme }) => resolveTheme(theme).coral};
+  background: #fff3ed;
+  color: #6d2612;
+  font-size: 0.92rem;
+`
+
+export const NoticeBanner = styled.p`
+  margin: 0 0 1rem;
+  padding: 0.78rem 1rem;
+  border-radius: 12px;
+  border: 1px solid #cce3be;
+  border-left: 4px solid #2b7548;
+  background: #eff7e8;
+  color: #173c2b;
+  font-size: 0.92rem;
+  font-weight: 550;
+  animation: ${protocolFadeUp} 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+`
+
+export const FlagNoticeBanner = styled.p`
+  margin: 0.25rem 0 0;
+  padding: 0.64rem 0.88rem;
+  border-radius: 10px;
+  border: 1px solid #d5e2d2;
+  border-left: 3px solid ${({ theme }) => resolveTheme(theme).pine};
+  background: ${({ theme }) => resolveTheme(theme).surfaceSoft};
+  color: ${({ theme }) => resolveTheme(theme).muted};
+  font-size: 0.85rem;
+  line-height: 1.45;
+`
+
+export const StartGrid = styled.div`
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr);
+  gap: 24px;
+  align-items: start;
+  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  @media (max-width: 960px) {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+`
+
+export const FormPanel = styled.form`
+  width: 100%;
+  min-width: 0;
+  background: ${({ theme }) => resolveTheme(theme).surface};
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid #d5dfd4;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 8px 24px rgba(16, 63, 54, 0.04);
+
+  @media (max-width: 560px) {
+    padding: 16px;
+  }
+`
+
+export const PanelCard = styled.section`
+  background: ${({ theme }) => resolveTheme(theme).surface};
+  border: 1px solid #d5dfd4;
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 1px 2px rgba(16, 63, 54, 0.03), 0 6px 18px rgba(16, 63, 54, 0.035);
+
+  @media (max-width: 560px) {
+    padding: 16px;
+  }
+`
+
+export const ProtocolLayout = styled.div`
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
+  gap: 24px;
+  align-items: start;
+  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  @media (max-width: 920px) {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+`
+
+export const ActionCard = styled.article`
+  background: ${({ theme }) => resolveTheme(theme).surface};
+  border: 1px solid #d5dfd4;
+  border-radius: 15px;
+  padding: 20px 22px;
+  margin-bottom: 14px;
+  box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
+  transition: border-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s ease;
+  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  &:hover {
+    border-color: #b7cabd;
+    box-shadow: 0 2px 6px rgba(16, 63, 54, 0.06), 0 12px 26px rgba(16, 63, 54, 0.06);
+    transform: translateY(-1px);
+  }
+
+  &[data-source] {
+    border-color: #145144;
+    box-shadow: 0 0 0 3px rgba(20, 81, 68, 0.12), 0 8px 22px rgba(16, 63, 54, 0.08);
+  }
+
+  &[data-published='true'] {
+    background: #fcfdf9;
+    border-color: #cbe0c5;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.55rem 0.75rem;
+  }
+
+  footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+    margin: 1rem 0 0;
+    padding-top: 0.9rem;
+    border-top: 1px solid #edf2ea;
+  }
+
+  @media (max-width: 560px) {
+    padding: 16px;
+  }
+`
+
+export const SidebarNoteCard = styled.div`
+  background: ${({ theme }) => resolveTheme(theme).surface};
+  border: 1px solid #d5dfd4;
+  border-radius: 15px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+  box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
+  transition: border-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s ease;
+  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  > p {
+    margin: 0;
+    font-size: 0.94rem;
+    color: #1a352f;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 560px) {
+    padding: 16px;
+  }
+`
+
+export const QuoteBox = styled.div`
+  margin-top: 0.55rem;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #f1f5e9;
+  border: 1px solid #e0e9d4;
+`
+
+export const SectionHead = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0 0 0.85rem;
+`
+
+export const CountBadge = styled.span`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.75rem;
+  padding: 0.16rem 0.58rem;
+  border-radius: 99px;
+  background: #eaf0e4;
+  color: #3f5a50;
+  font-size: 0.76rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+`
+
+export const PublishBar = styled.div`
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  margin-top: 1.1rem;
+`
+
+const SkeletonGrid = styled.div`
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
+  gap: 24px;
+
+  @media (max-width: 920px) {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+`
+
+const SkeletonCol = styled.div`
+  display: grid;
+  gap: 14px;
+  align-content: start;
+`
+
+const SkeletonCard = styled.div`
+  background: ${({ theme }) => resolveTheme(theme).surface};
+  border: 1px solid #dde5dc;
+  border-radius: 15px;
+  padding: 20px 22px;
+  display: grid;
+  gap: 12px;
+`
+
+const SkeletonRow = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+`
+
+const SkeletonFields = styled.div`
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+`
+
+const SkeletonShimmer = styled('span', ignoreTransientProps)<{
+  $height: string
+  $width?: string
+  $radius?: string
+  $wide?: boolean
+}>`
+  display: block;
+  height: ${({ $height }) => $height};
+  width: ${({ $width }) => $width ?? '100%'};
+  border-radius: ${({ $radius }) => $radius ?? '8px'};
+  grid-column: ${({ $wide }) => ($wide ? '1 / -1' : 'auto')};
+  background: linear-gradient(90deg, #eef2eb 25%, #e2eadc 50%, #eef2eb 75%);
+  background-size: 200% 100%;
+  animation: ${protocolShimmer} 1.5s ease-in-out infinite;
+`
+
+export const SkeletonPanel = styled.div``
+
+export function ProtocolSkeleton() {
+  return (
+    <SkeletonPanel className="protocol-skeleton" role="status" aria-live="polite" aria-busy="true">
+      <span className="protocol-sr-only">Загружаем протокол…</span>
+      <SkeletonGrid className="protocol-skeleton-grid" aria-hidden="true">
+        <SkeletonCol className="protocol-skeleton-col">
+          <SkeletonCard className="protocol-skel-card">
+            <SkeletonRow className="protocol-skel-row">
+              <SkeletonShimmer className="protocol-skel-bar protocol-skel-title" $height="20px" $width="58%" />
+              <SkeletonShimmer className="protocol-skel-pill" $height="24px" $width="112px" $radius="99px" />
+            </SkeletonRow>
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-sub" $height="14px" $width="42%" />
+            <SkeletonFields className="protocol-skel-fields">
+              <SkeletonShimmer className="protocol-skel-input protocol-skel-wide" $height="42px" $radius="10px" $wide />
+              <SkeletonShimmer className="protocol-skel-input" $height="42px" $radius="10px" />
+              <SkeletonShimmer className="protocol-skel-input" $height="42px" $radius="10px" />
+            </SkeletonFields>
+          </SkeletonCard>
+          <SkeletonCard className="protocol-skel-card">
+            <SkeletonRow className="protocol-skel-row">
+              <SkeletonShimmer className="protocol-skel-bar protocol-skel-title" $height="20px" $width="58%" />
+              <SkeletonShimmer className="protocol-skel-pill" $height="24px" $width="112px" $radius="99px" />
+            </SkeletonRow>
+            <SkeletonFields className="protocol-skel-fields">
+              <SkeletonShimmer className="protocol-skel-input protocol-skel-wide" $height="42px" $radius="10px" $wide />
+              <SkeletonShimmer className="protocol-skel-input" $height="42px" $radius="10px" />
+              <SkeletonShimmer className="protocol-skel-input" $height="42px" $radius="10px" />
+            </SkeletonFields>
+          </SkeletonCard>
+        </SkeletonCol>
+        <SkeletonCol className="protocol-skeleton-col">
+          <SkeletonCard className="protocol-skel-card">
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-heading" $height="18px" $width="46%" />
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-line" $height="14px" $width="100%" />
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-line short" $height="14px" $width="72%" />
+          </SkeletonCard>
+          <SkeletonCard className="protocol-skel-card">
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-heading" $height="18px" $width="46%" />
+            <SkeletonShimmer className="protocol-skel-bar protocol-skel-line" $height="14px" $width="100%" />
+          </SkeletonCard>
+        </SkeletonCol>
+      </SkeletonGrid>
+    </SkeletonPanel>
+  )
+}

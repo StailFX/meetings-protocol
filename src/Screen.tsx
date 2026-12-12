@@ -1,20 +1,34 @@
 import { useId, useState } from 'react'
 import sample from '../fixtures/gigachat_sample.json'
+import {
+  ActionCard,
+  CountBadge,
+  HeroBanner,
+  HeroBody,
+  HeroEyebrow,
+  HeroMeta,
+  HeroWave,
+  ProtocolLayout,
+  ProtocolPage,
+  ProtocolSurface,
+  QuoteBox,
+  SectionHead,
+  SidebarNoteCard,
+} from './styled'
 
 const { decisions, proposedActions, openQuestions, clarifications } = sample.expectedAnalysis
-const participants = [...new Set(sample.segments.map(segment => segment.speaker))]
+const participants = [...new Set(sample.segments.map((segment) => segment.speaker))]
 type Proposal = (typeof proposedActions)[number]
-const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
 
 function Evidence({ segmentId }: { segmentId: string }) {
-  const segment = sample.segments.find(item => item.id === segmentId)
+  const segment = sample.segments.find((item) => item.id === segmentId)
   if (!segment) return <p>Источник недоступен</p>
   return (
     <details>
       <summary>Исходная реплика · {segment.speaker}</summary>
-      <div className="protocol-quote-box">
+      <QuoteBox className="protocol-quote-box">
         <blockquote>{segment.text}</blockquote>
-      </div>
+      </QuoteBox>
     </details>
   )
 }
@@ -37,12 +51,12 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
   const [assignee, setAssignee] = useState(proposal.assignee ?? '')
   const [dueDate, setDueDate] = useState(proposal.dueDate ?? '')
   const ready = Boolean(title.trim() && assignee && dueDate)
-  const clarification = clarifications.find(item => item.actionId === proposal.id)
+  const clarification = clarifications.find((item) => item.actionId === proposal.id)
 
   const question = clarificationFor(assignee, dueDate, clarification?.question)
 
   return (
-    <article aria-labelledby={id + '-heading'}>
+    <ActionCard aria-labelledby={id + '-heading'}>
       <header>
         <h3 id={id + '-heading'}>{title.trim() || 'Поручение без названия'}</h3>
         <span
@@ -58,73 +72,76 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
       <div className="protocol-fields">
         <div className="protocol-title">
           <label htmlFor={id + '-title'}>Формулировка</label>
-          <input id={id + '-title'} value={title} onChange={event => setTitle(event.target.value)} />
+          <input id={id + '-title'} value={title} onChange={(event) => setTitle(event.target.value)} />
           <small>{origin(title, proposal.title)}</small>
         </div>
         <div>
           <label htmlFor={id + '-assignee'}>Исполнитель</label>
-          <select id={id + '-assignee'} value={assignee} onChange={event => setAssignee(event.target.value)}>
+          <select id={id + '-assignee'} value={assignee} onChange={(event) => setAssignee(event.target.value)}>
             <option value="">Выбрать участника</option>
-            {participants.map(person => <option key={person}>{person}</option>)}
+            {participants.map((person) => (
+              <option key={person}>{person}</option>
+            ))}
           </select>
           <small>{origin(assignee, proposal.assignee)}</small>
         </div>
         <div>
           <label htmlFor={id + '-due'}>Срок</label>
-          <input type="date" id={id + '-due'} value={dueDate} onChange={event => setDueDate(event.target.value)} />
+          <input type="date" id={id + '-due'} value={dueDate} onChange={(event) => setDueDate(event.target.value)} />
           <small>{origin(dueDate, proposal.dueDate)}</small>
         </div>
       </div>
       <Evidence segmentId={proposal.segmentId} />
-    </article>
+    </ActionCard>
   )
 }
 
 export default function Screen() {
   return (
-    <main className="replica-protocol">
-      <div className="protocol-page">
-        <header className="protocol-intro">
-          <div className="protocol-intro-body">
-            <p className="protocol-eyebrow">Демонстрационная встреча · 9 декабря 2026</p>
+    <ProtocolSurface className="replica-protocol">
+      <ProtocolPage className="protocol-page">
+        <HeroBanner className="protocol-intro">
+          <HeroBody className="protocol-intro-body">
+            <HeroEyebrow className="protocol-eyebrow">Демонстрационная встреча · 9 декабря 2026</HeroEyebrow>
             <h1>Протокол встречи</h1>
-            <p className="protocol-meta">Планёрка по запуску сайта</p>
-          </div>
-          <div className="protocol-wave" aria-hidden="true">
-            {waveHeights.map((height, idx) => (
-              <i key={idx} style={{ height: `${height}%`, animationDelay: `${(idx * 0.14).toFixed(2)}s` }} />
-            ))}
-          </div>
-        </header>
+            <HeroMeta className="protocol-meta">Планёрка по запуску сайта</HeroMeta>
+          </HeroBody>
+          <HeroWave />
+        </HeroBanner>
         <p className="protocol-demo-note">
           Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления экрана.
         </p>
-        <div className="protocol-layout">
+        <ProtocolLayout className="protocol-layout">
           <section className="protocol-actions-col">
-            <div className="protocol-section-head">
+            <SectionHead className="protocol-section-head">
               <h2>Поручения</h2>
-              <span className="protocol-count">{proposedActions.length}</span>
-            </div>
-            {proposedActions.map(proposal => <ActionEditor key={proposal.id} proposal={proposal} />)}
+              <CountBadge className="protocol-count">{proposedActions.length}</CountBadge>
+            </SectionHead>
+            {proposedActions.map((proposal) => (
+              <ActionEditor key={proposal.id} proposal={proposal} />
+            ))}
           </section>
           <aside className="protocol-sidebar">
-            {[{ heading: 'Решения', rows: decisions }, { heading: 'Открытые вопросы', rows: openQuestions }].map(({ heading, rows }) => (
+            {[
+              { heading: 'Решения', rows: decisions },
+              { heading: 'Открытые вопросы', rows: openQuestions },
+            ].map(({ heading, rows }) => (
               <section key={heading} className="protocol-side-group">
-                <div className="protocol-section-head">
+                <SectionHead className="protocol-section-head">
                   <h2>{heading}</h2>
-                  <span className="protocol-count">{rows.length}</span>
-                </div>
-                {rows.map(item => (
-                  <div key={item.segmentId} className="protocol-note">
+                  <CountBadge className="protocol-count">{rows.length}</CountBadge>
+                </SectionHead>
+                {rows.map((item) => (
+                  <SidebarNoteCard key={item.segmentId} className="protocol-note">
                     <p>{item.text}</p>
                     <Evidence segmentId={item.segmentId} />
-                  </div>
+                  </SidebarNoteCard>
                 ))}
               </section>
             ))}
           </aside>
-        </div>
-      </div>
-    </main>
+        </ProtocolLayout>
+      </ProtocolPage>
+    </ProtocolSurface>
   )
 }

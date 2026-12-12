@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useContext, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
 import {
   activeRunKey,
   api,
@@ -10,26 +11,75 @@ import {
   setApiBaseUrl,
 } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
+import {
+  apiModeToProvider,
+  clearFeedback,
+  createProtocolStore,
+  providerToApiMode,
+  selectAiParseEnabled,
+  selectBusy,
+  selectError,
+  selectNotice,
+  selectProvider,
+  selectRuns,
+  selectSelectedRunId,
+  setAiParseEnabled,
+  setBusy,
+  setError,
+  setNotice,
+  setProvider,
+  setRuns,
+  setSelectedRunId,
+  type AppDispatch,
+  type ProtocolMeetingItem,
+} from './store'
+import {
+  ActionBar,
+  ActionCard,
+  AlertBanner,
+  CountBadge,
+  FlagNoticeBanner,
+  FormPanel,
+  HeroBanner,
+  HeroBody,
+  HeroEyebrow,
+  HeroMeta,
+  HeroWave,
+  NoticeBanner,
+  PanelCard,
+  ProtocolLayout,
+  ProtocolPage,
+  ProtocolSkeleton,
+  ProtocolSurface,
+  PublishBar,
+  QuoteBox,
+  SectionHead,
+  SidebarNoteCard,
+  StartGrid,
+} from './styled'
 
-export type ProtocolMeetingItem = {
-  id: string
-  runId: string
-  title: string
-  meetingDate: string
-  publishedCount?: number
-  actionCount?: number
-}
+export type { ProtocolMeetingItem }
 
 export type ProtocolContext = {
   basePath?: string
   route?: string
   embedded?: boolean
   apiBaseUrl?: string
+  flags?: {
+    aiParse?: boolean
+  }
   navigate?: (path: string) => void
   onChanged?: (entity: 'run' | 'task' | 'question') => void
   services?: {
     listMeetings?: () => Promise<readonly ProtocolMeetingItem[]>
   }
+}
+
+export type LiveProtocolProps = {
+  boardUrl?: string
+  demoUrl?: string
+  aiParseEnabled?: boolean
+  context?: ProtocolContext
 }
 
 const initialDate = () => {
@@ -69,8 +119,6 @@ const timeZoneLabels: Record<string, string> = {
   'Etc/UTC': 'UTC',
   UTC: 'UTC',
 }
-
-const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
 
 const guideSteps = [
   {
@@ -155,68 +203,6 @@ function question(fields: Fields) {
 
 type Drafts = Record<string, Partial<Fields>>
 
-function HeroWave() {
-  return (
-    <div className="protocol-wave" aria-hidden="true">
-      {waveHeights.map((height, idx) => (
-        <i
-          key={idx}
-          style={{
-            height: `${height}%`,
-            animationDelay: `${(idx * 0.14).toFixed(2)}s`,
-          }}
-        />
-      ))}
-    </div>
-  )
-}
-
-function ProtocolSkeleton() {
-  return (
-    <div className="protocol-skeleton" role="status" aria-live="polite" aria-busy="true">
-      <span className="protocol-sr-only">Загружаем протокол…</span>
-      <div className="protocol-skeleton-grid" aria-hidden="true">
-        <div className="protocol-skeleton-col">
-          <div className="protocol-skel-card">
-            <div className="protocol-skel-row">
-              <span className="protocol-skel-bar protocol-skel-title" />
-              <span className="protocol-skel-pill" />
-            </div>
-            <div className="protocol-skel-bar protocol-skel-sub" />
-            <div className="protocol-skel-fields">
-              <span className="protocol-skel-input protocol-skel-wide" />
-              <span className="protocol-skel-input" />
-              <span className="protocol-skel-input" />
-            </div>
-          </div>
-          <div className="protocol-skel-card">
-            <div className="protocol-skel-row">
-              <span className="protocol-skel-bar protocol-skel-title" />
-              <span className="protocol-skel-pill" />
-            </div>
-            <div className="protocol-skel-fields">
-              <span className="protocol-skel-input protocol-skel-wide" />
-              <span className="protocol-skel-input" />
-              <span className="protocol-skel-input" />
-            </div>
-          </div>
-        </div>
-        <div className="protocol-skeleton-col">
-          <div className="protocol-skel-card">
-            <div className="protocol-skel-bar protocol-skel-heading" />
-            <div className="protocol-skel-bar protocol-skel-line" />
-            <div className="protocol-skel-bar protocol-skel-line short" />
-          </div>
-          <div className="protocol-skel-card">
-            <div className="protocol-skel-bar protocol-skel-heading" />
-            <div className="protocol-skel-bar protocol-skel-line" />
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
 function Row({
   action,
   draft,
@@ -261,7 +247,7 @@ function Row({
         ? 'Введено редактором'
         : 'Из реплики'
   return (
-    <article aria-label={action.title} data-source={source || undefined} data-published={published || undefined}>
+    <ActionCard aria-label={action.title} data-source={source || undefined} data-published={published || undefined}>
       <header>
         <h3>{action.title}</h3>
         <span
@@ -317,7 +303,7 @@ function Row({
       </fieldset>
       <details open={source || undefined} data-segment={action.segmentId}>
         <summary>Исходная реплика</summary>
-        <div className="protocol-quote-box">
+        <QuoteBox className="protocol-quote-box">
           <blockquote>{action.quote}</blockquote>
           {openSource && (
             <p className="protocol-source-jump">
@@ -326,7 +312,7 @@ function Row({
               </button>
             </p>
           )}
-        </div>
+        </QuoteBox>
       </details>
       <footer>
         <button
@@ -347,30 +333,31 @@ function Row({
           Выбрать к публикации
         </label>
       </footer>
-    </article>
+    </ActionCard>
   )
 }
 
-export default function LiveProtocol({
-  boardUrl,
-  demoUrl = '?demo=1',
-  context,
-}: {
-  boardUrl?: string
-  demoUrl?: string
-  context?: ProtocolContext
-}) {
+function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, context }: LiveProtocolProps) {
+  const dispatch = useDispatch<AppDispatch>()
+  const meetings = useSelector(selectRuns)
+  const selectedRunId = useSelector(selectSelectedRunId)
+  const provider = useSelector(selectProvider)
+  const busy = useSelector(selectBusy)
+  const error = useSelector(selectError)
+  const notice = useSelector(selectNotice)
+  const storeAiParseEnabled = useSelector(selectAiParseEnabled)
+
+  const propAiParseEnabled = aiParseEnabled ?? context?.flags?.aiParse
+  const isAiParseEnabled = propAiParseEnabled ?? storeAiParseEnabled
+  const effectiveMode: 'live' | 'manual' = isAiParseEnabled ? providerToApiMode(provider) : 'manual'
+
   const [params] = useState(() => startParams(context?.route))
   const [run, setRun] = useState<Run | null>(null)
-  const [meetings, setMeetings] = useState<readonly ProtocolMeetingItem[]>([])
   const [restoring, setRestoring] = useState(true)
   const [restoreError, setRestoreError] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const [resumeId, setResumeId] = useState(params.runId)
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
   const locked = useRef(false)
-  const [mode, setMode] = useState<'live' | 'manual'>('live')
   const [meetingTitle, setMeetingTitle] = useState('')
   const [text, setText] = useState('')
   const [names, setNames] = useState('')
@@ -387,7 +374,6 @@ export default function LiveProtocol({
   const [drafts, setDrafts] = useState<Drafts>({})
   const [choices, setChoices] = useState<string[]>([])
   const [conflict, setConflict] = useState(false)
-  const [notice, setNotice] = useState('')
   const [sourceId, setSourceId] = useState(params.segmentId)
   const area = useRef<HTMLDivElement>(null)
   const runPath = '/runs/' + encodeURIComponent(run?.runId || '')
@@ -403,14 +389,26 @@ export default function LiveProtocol({
     setApiBaseUrl(context.apiBaseUrl)
   }
 
+  useEffect(() => {
+    if (typeof propAiParseEnabled === 'boolean' && propAiParseEnabled !== storeAiParseEnabled) {
+      dispatch(setAiParseEnabled(propAiParseEnabled))
+    }
+  }, [dispatch, propAiParseEnabled, storeAiParseEnabled])
+
   const refreshMeetings = () => {
     if (!context?.services?.listMeetings) return
-    void context.services.listMeetings().then(setMeetings).catch(() => {})
+    void context.services
+      .listMeetings()
+      .then((list) => dispatch(setRuns(list)))
+      .catch(() => {})
   }
 
   useEffect(() => {
     const requested = routeRunId(context?.route)
-    if (requested && requested !== resumeId && requested !== run?.runId) setResumeId(requested)
+    if (requested && requested !== resumeId && requested !== run?.runId) {
+      setResumeId(requested)
+      dispatch(setSelectedRunId(requested))
+    }
   }, [context?.route])
 
   useEffect(() => {
@@ -420,7 +418,7 @@ export default function LiveProtocol({
     }
     setRestoring(true)
     setRestoreError(false)
-    setError('')
+    dispatch(setError(''))
     ;(async () => {
       await api('/session')
       if (!active) return
@@ -434,7 +432,9 @@ export default function LiveProtocol({
         if (Array.isArray(saved.participants)) setNames(saved.participants.join(', '))
         if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
         if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
-        if (saved.mode === 'manual' || saved.mode === 'live') setMode(saved.mode)
+        if (saved.mode === 'manual' || saved.mode === 'live') {
+          dispatch(setProvider(isAiParseEnabled ? apiModeToProvider(saved.mode) : 'deterministic'))
+        }
       }
       if (pending) {
         const result = await replay(pending)
@@ -448,7 +448,10 @@ export default function LiveProtocol({
         }
       }
       const restored = target ? await api<Run>('/runs/' + encodeURIComponent(target)) : null
-      if (active) setRun(restored)
+      if (active) {
+        setRun(restored)
+        dispatch(setSelectedRunId(restored?.runId ?? null))
+      }
     })()
       .catch((err) => {
         if (active) {
@@ -456,9 +459,10 @@ export default function LiveProtocol({
             remember(null, context?.embedded)
             setResumeId(null)
             setRun(null)
+            dispatch(setSelectedRunId(null))
           } else {
             setRestoreError(!(err instanceof ApiError && err.code === 'provider_failed' && !resumeId))
-            setError(message(err))
+            dispatch(setError(message(err)))
           }
         }
       })
@@ -481,9 +485,8 @@ export default function LiveProtocol({
   async function perform(task: () => Promise<void>) {
     if (locked.current) return
     locked.current = true
-    setBusy(true)
-    setError('')
-    setNotice('')
+    dispatch(setBusy(true))
+    dispatch(clearFeedback())
     try {
       await task()
     } catch (err) {
@@ -493,16 +496,18 @@ export default function LiveProtocol({
           setRun(fresh)
           setChoices([])
           setConflict(true)
-          setError(
-            'Протокол изменился в другой вкладке. Загружена актуальная версия. Ваши правки сохранены в форме.',
+          dispatch(
+            setError(
+              'Протокол изменился в другой вкладке. Загружена актуальная версия. Ваши правки сохранены в форме.',
+            ),
           )
         } catch (refreshError) {
-          setError(message(refreshError))
+          dispatch(setError(message(refreshError)))
         }
-      } else setError(message(err))
+      } else dispatch(setError(message(err)))
     } finally {
       locked.current = false
-      setBusy(false)
+      dispatch(setBusy(false))
     }
   }
 
@@ -510,7 +515,7 @@ export default function LiveProtocol({
     void perform(async () => {
       if (!participants.length) throw new Error('Укажите хотя бы одного участника.')
       const payload: Record<string, unknown> = {
-        mode,
+        mode: effectiveMode,
         transcript: text,
         participants,
         meetingDate,
@@ -520,6 +525,7 @@ export default function LiveProtocol({
       const value = await mutate<Run>('/runs', payload)
       remember(value.runId, context?.embedded)
       setRun(value)
+      dispatch(setSelectedRunId(value.runId))
       setText('')
       setMeetingTitle('')
       setConflict(false)
@@ -540,12 +546,12 @@ export default function LiveProtocol({
     remember(null, context?.embedded)
     setResumeId(null)
     setRun(null)
+    dispatch(setSelectedRunId(null))
     setSourceId(null)
     setDrafts({})
     setChoices([])
     setConflict(false)
-    setError('')
-    setNotice('')
+    dispatch(clearFeedback())
     if (restoreError) setAttempt((i) => i + 1)
     if (context?.embedded && context.navigate) {
       context.navigate('/protocols')
@@ -559,6 +565,7 @@ export default function LiveProtocol({
     }
     remember(nextId, context?.embedded)
     setResumeId(nextId)
+    dispatch(setSelectedRunId(nextId))
     setSourceId(null)
     setDrafts({})
     setChoices([])
@@ -596,7 +603,7 @@ export default function LiveProtocol({
         delete next[action.id]
         return next
       })
-      setNotice('Правки сохранены.')
+      dispatch(setNotice('Правки сохранены.'))
     })
   }
   const selected = choices.filter(
@@ -611,7 +618,7 @@ export default function LiveProtocol({
       })
       setRun(result.run)
       setChoices([])
-      setNotice('Выбранные поручения опубликованы.')
+      dispatch(setNotice('Выбранные поручения опубликованы.'))
       refreshMeetings()
       context?.onChanged?.('task')
     })
@@ -623,7 +630,6 @@ export default function LiveProtocol({
     context.navigate('/board')
   }
 
-  const Root = context?.embedded ? 'section' : 'main'
   const heroSubtitleParts = run
     ? [
         formatMeetingDate(run.meetingDate),
@@ -633,23 +639,28 @@ export default function LiveProtocol({
     : []
 
   return (
-    <Root className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`} aria-label="Протокол встречи">
-      <div className="protocol-page" ref={area}>
-        <header className="protocol-intro">
-          <div className="protocol-intro-body">
-            <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
+    <ProtocolSurface
+      as={context?.embedded ? 'section' : 'main'}
+      $embedded={Boolean(context?.embedded)}
+      className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`}
+      aria-label="Протокол встречи"
+    >
+      <ProtocolPage $embedded={Boolean(context?.embedded)} className="protocol-page" ref={area}>
+        <HeroBanner className="protocol-intro">
+          <HeroBody className="protocol-intro-body">
+            <HeroEyebrow className="protocol-eyebrow">Реплика / Разбор встречи</HeroEyebrow>
             <h1>{run?.meetingTitle || 'Протокол встречи'}</h1>
             {run ? (
-              <p className="protocol-meta">{heroSubtitleParts.join(' · ')}</p>
+              <HeroMeta className="protocol-meta">{heroSubtitleParts.join(' · ')}</HeroMeta>
             ) : (
-              <p className="protocol-meta">
+              <HeroMeta className="protocol-meta">
                 Проверьте поручения, решения и открытые вопросы по словам участников.
-              </p>
+              </HeroMeta>
             )}
-          </div>
+          </HeroBody>
           <HeroWave />
-        </header>
-        <nav className="protocol-nav" aria-label="Разделы">
+        </HeroBanner>
+        <ActionBar className="protocol-nav" aria-label="Разделы">
           {!context?.embedded && (
             <a className="protocol-nav-link" href={board} onClick={followBoard}>
               Открыть доску
@@ -669,7 +680,7 @@ export default function LiveProtocol({
             <label className="protocol-picker">
               <span>Сохранённые встречи</span>
               <select
-                value={run?.runId ?? ''}
+                value={run?.runId ?? selectedRunId ?? ''}
                 onChange={(e) => openMeeting(e.target.value)}
               >
                 <option value="">Новая расшифровка…</option>
@@ -681,16 +692,16 @@ export default function LiveProtocol({
               </select>
             </label>
           )}
-        </nav>
+        </ActionBar>
         {error && (
-          <p role="alert" className="protocol-alert">
+          <AlertBanner role="alert" className="protocol-alert">
             {error}
-          </p>
+          </AlertBanner>
         )}
         {notice && (
-          <p role="status" className="protocol-notice">
+          <NoticeBanner role="status" className="protocol-notice">
             {notice}
-          </p>
+          </NoticeBanner>
         )}
         {restoring ? (
           <ProtocolSkeleton />
@@ -701,8 +712,8 @@ export default function LiveProtocol({
             </button>
           </div>
         ) : !run ? (
-          <div className="protocol-start-grid">
-            <form
+          <StartGrid className="protocol-start-grid">
+            <FormPanel
               className="protocol-start"
               onSubmit={(e) => {
                 e.preventDefault()
@@ -775,27 +786,35 @@ export default function LiveProtocol({
                   Способ разбора
                   <select
                     disabled={busy}
-                    value={mode}
-                    onChange={(e) => setMode(e.target.value as 'live' | 'manual')}
+                    value={effectiveMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as 'live' | 'manual'
+                      dispatch(setProvider(isAiParseEnabled ? apiModeToProvider(nextMode) : 'deterministic'))
+                    }}
                   >
-                    <option value="live">Авторазбор</option>
+                    {isAiParseEnabled && <option value="live">Авторазбор</option>}
                     <option value="manual">По репликам</option>
                   </select>
                 </label>
               </div>
+              {!isAiParseEnabled && (
+                <FlagNoticeBanner className="protocol-flag-notice" role="note">
+                  Авторазбор отключён в настройках стенда — используется разбор по репликам.
+                </FlagNoticeBanner>
+              )}
               <div className="protocol-start-actions">
                 <button className="protocol-primary" disabled={busy || !text.trim() || !participants.length}>
                   {busy ? 'Создаём черновик…' : 'Создать черновик'}
                 </button>
               </div>
-            </form>
+            </FormPanel>
             <aside className="protocol-guide" aria-label="Справка и недавние встречи">
               {meetings.length > 0 && (
-                <section className="protocol-guide-card">
-                  <div className="protocol-section-head">
+                <PanelCard className="protocol-guide-card">
+                  <SectionHead className="protocol-section-head">
                     <h2>Недавние встречи</h2>
-                    <span className="protocol-count">{meetings.length}</span>
-                  </div>
+                    <CountBadge className="protocol-count">{meetings.length}</CountBadge>
+                  </SectionHead>
                   <ul className="protocol-recent-list">
                     {meetings.slice(0, 5).map((m) => (
                       <li key={m.runId}>
@@ -820,13 +839,13 @@ export default function LiveProtocol({
                       </li>
                     ))}
                   </ul>
-                </section>
+                </PanelCard>
               )}
-              <section className="protocol-guide-card">
-                <div className="protocol-section-head">
+              <PanelCard className="protocol-guide-card">
+                <SectionHead className="protocol-section-head">
                   <h2>Как это работает</h2>
-                  <span className="protocol-count">3 шага</span>
-                </div>
+                  <CountBadge className="protocol-count">3 шага</CountBadge>
+                </SectionHead>
                 <ol className="protocol-steps">
                   {guideSteps.map((step) => (
                     <li key={step.num}>
@@ -840,16 +859,16 @@ export default function LiveProtocol({
                     </li>
                   ))}
                 </ol>
-              </section>
+              </PanelCard>
             </aside>
-          </div>
+          </StartGrid>
         ) : (
-          <div className="protocol-layout">
+          <ProtocolLayout className="protocol-layout">
             <section className="protocol-actions-col">
-              <div className="protocol-section-head">
+              <SectionHead className="protocol-section-head">
                 <h2>Поручения</h2>
-                <span className="protocol-count">{run.actions.length}</span>
-              </div>
+                <CountBadge className="protocol-count">{run.actions.length}</CountBadge>
+              </SectionHead>
               {!run.actions.length && <p className="protocol-empty">Поручений не найдено.</p>}
               {run.actions.map((action) => (
                 <Row
@@ -878,7 +897,7 @@ export default function LiveProtocol({
                   }
                 />
               ))}
-              <div className="protocol-publish-bar">
+              <PublishBar className="protocol-publish-bar">
                 <button
                   className="protocol-primary"
                   type="button"
@@ -890,7 +909,7 @@ export default function LiveProtocol({
                 {selected.length > 0 && (
                   <span className="protocol-publish-hint">Выбрано: {selected.length}</span>
                 )}
-              </div>
+              </PublishBar>
             </section>
             <aside className="protocol-sidebar">
               {[
@@ -898,28 +917,49 @@ export default function LiveProtocol({
                 { heading: 'Открытые вопросы', rows: run.openQuestions },
               ].map((group) => (
                 <section key={group.heading} className="protocol-side-group">
-                  <div className="protocol-section-head">
+                  <SectionHead className="protocol-section-head">
                     <h2>{group.heading}</h2>
-                    <span className="protocol-count">{group.rows.length}</span>
-                  </div>
+                    <CountBadge className="protocol-count">{group.rows.length}</CountBadge>
+                  </SectionHead>
                   {!group.rows.length && <p className="protocol-empty">Нет записей.</p>}
                   {group.rows.map((item, i) => (
-                    <div className="protocol-note" key={i}>
+                    <SidebarNoteCard className="protocol-note" key={i}>
                       <p>{item.text}</p>
                       <details data-segment={item.segmentId} open={sourceId === item.segmentId || undefined}>
                         <summary>Исходная реплика</summary>
-                        <div className="protocol-quote-box">
+                        <QuoteBox className="protocol-quote-box">
                           <blockquote>{run.segments.find((s) => s.id === item.segmentId)?.text}</blockquote>
-                        </div>
+                        </QuoteBox>
                       </details>
-                    </div>
+                    </SidebarNoteCard>
                   ))}
                 </section>
               ))}
             </aside>
-          </div>
+          </ProtocolLayout>
         )}
-      </div>
-    </Root>
+      </ProtocolPage>
+    </ProtocolSurface>
+  )
+}
+
+export default function LiveProtocol(props: LiveProtocolProps) {
+  const existingReduxContext = useContext(ReactReduxContext)
+  const [fallbackStore] = useState(() =>
+    existingReduxContext
+      ? null
+      : createProtocolStore({
+          aiParseEnabled: props.aiParseEnabled ?? props.context?.flags?.aiParse ?? true,
+        }),
+  )
+
+  if (existingReduxContext) {
+    return <LiveProtocolInner {...props} />
+  }
+
+  return (
+    <Provider store={fallbackStore!}>
+      <LiveProtocolInner {...props} />
+    </Provider>
   )
 }

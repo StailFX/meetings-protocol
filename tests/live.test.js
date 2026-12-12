@@ -354,3 +354,86 @@ test('formats Russian hero metadata without AI jargon and opens a recent meeting
   expect(screen.getByText('9 декабря 2026 · Москва · Авторазбор')).toBeTruthy()
   expect(document.body.textContent).not.toMatch(/GigaChat|Europe\/Moscow/)
 })
+
+test('aiParseEnabled={false} forces deterministic mode, shows Russian notice without jargon, and updates Redux store', async () => {
+  const { Provider } = require('react-redux')
+  const { createProtocolStore, selectAiParseEnabled, selectProvider, selectRuns, selectSelectedRunId } = require('../src/store')
+  const { ProtocolEmotionProvider } = require('../src/theme')
+  const submitted = []
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs') {
+      submitted.push(JSON.parse(options.body))
+      return response(base)
+    }
+    throw Error(path)
+  })
+
+  const store = createProtocolStore({ aiParseEnabled: false })
+  const { container } = render(
+    React.createElement(
+      ProtocolEmotionProvider,
+      null,
+      React.createElement(
+        Provider,
+        { store },
+        React.createElement(LiveProtocol, {
+          aiParseEnabled: false,
+          context: {
+            services: {
+              listMeetings: async () => [
+                { id: 'meet1', runId: 'run1', title: 'Планёрка', meetingDate: '2026-12-11' },
+              ],
+            },
+          },
+        }),
+      ),
+    ),
+  )
+
+  const modeSelect = await screen.findByLabelText('Способ разбора')
+  expect(modeSelect.value).toBe('manual')
+  expect(Array.from(modeSelect.options).map((o) => o.textContent)).toEqual(['По репликам'])
+  expect(
+    screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
+  ).toBeTruthy()
+  expect(document.body.textContent).not.toMatch(/GigaChat|PostgreSQL|IndexedDB/)
+  expect(container.querySelectorAll('main').length).toBe(1)
+
+  fireEvent.change(modeSelect, { target: { value: 'live' } })
+  expect(modeSelect.value).toBe('manual')
+  expect(selectProvider(store.getState())).toBe('deterministic')
+  expect(selectAiParseEnabled(store.getState())).toBe(false)
+
+  fireEvent.change(screen.getByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  await screen.findAllByRole('article')
+
+  expect(submitted).toHaveLength(1)
+  expect(submitted[0].mode).toBe('manual')
+  expect(selectSelectedRunId(store.getState())).toBe('run1')
+  expect(selectRuns(store.getState())).toHaveLength(1)
+})
+
+test('embedded context renders section with zero nested main elements and honors context.flags.aiParse=false', async () => {
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/session') return response({ ok: true })
+    throw Error(path)
+  })
+  const { container } = render(
+    React.createElement(LiveProtocol, {
+      context: {
+        embedded: true,
+        basePath: '/meetings-intake',
+        flags: { aiParse: false },
+      },
+    }),
+  )
+  await screen.findByLabelText('Расшифровка')
+  expect(container.querySelectorAll('main').length).toBe(0)
+  expect(container.querySelectorAll('section.replica-protocol.rp-embedded').length).toBe(1)
+  expect(
+    screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
+  ).toBeTruthy()
+})
