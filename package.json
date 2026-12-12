@@ -44,6 +44,7 @@
           "tsconfig": {
             "module": "CommonJS",
             "moduleResolution": "Node",
+            "paths": { "@replica/ui/api": ["./node_modules/@replica/ui/dist/api/index.d.ts"] },
             "jsx": "react-jsx",
             "resolveJsonModule": true,
             "esModuleInterop": true
