@@ -37,6 +37,75 @@ const initialDate = () => {
   return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
 }
 
+const russianDate = new Intl.DateTimeFormat('ru-RU', {
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+  timeZone: 'UTC',
+})
+
+const timeZoneLabels: Record<string, string> = {
+  'Europe/Moscow': 'Москва',
+  'Europe/Kaliningrad': 'Калининград',
+  'Europe/Samara': 'Самара',
+  'Europe/Volgograd': 'Волгоград',
+  'Europe/Saratov': 'Саратов',
+  'Europe/Minsk': 'Минск',
+  'Asia/Yekaterinburg': 'Екатеринбург',
+  'Asia/Omsk': 'Омск',
+  'Asia/Novosibirsk': 'Новосибирск',
+  'Asia/Krasnoyarsk': 'Красноярск',
+  'Asia/Irkutsk': 'Иркутск',
+  'Asia/Yakutsk': 'Якутск',
+  'Asia/Vladivostok': 'Владивосток',
+  'Asia/Magadan': 'Магадан',
+  'Asia/Kamchatka': 'Камчатка',
+  'Asia/Almaty': 'Алматы',
+  'Asia/Tbilisi': 'Тбилиси',
+  'Asia/Yerevan': 'Ереван',
+  'Asia/Dubai': 'Дубай',
+  'Europe/London': 'Лондон',
+  'Europe/Berlin': 'Берлин',
+  'Etc/UTC': 'UTC',
+  UTC: 'UTC',
+}
+
+const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
+
+const guideSteps = [
+  {
+    num: '01',
+    title: 'Вставьте расшифровку',
+    desc: 'Скопируйте текст встречи и перечислите участников через запятую.',
+  },
+  {
+    num: '02',
+    title: 'Уточните детали',
+    desc: 'Сверьте формулировки, исполнителей и сроки с исходными репликами.',
+  },
+  {
+    num: '03',
+    title: 'Опубликуйте на доску',
+    desc: 'Отметьте готовые поручения — они сразу попадут в командную доску.',
+  },
+] as const
+
+function formatMeetingDate(isoDate: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim())
+  if (!match) return isoDate
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+  if (Number.isNaN(date.getTime())) return isoDate
+  return russianDate.format(date).replace(/\s*г\.?$/i, '')
+}
+
+function formatTimeZone(tz: string): string {
+  const trimmed = tz.trim()
+  if (!trimmed) return ''
+  if (timeZoneLabels[trimmed]) return timeZoneLabels[trimmed]
+  if (trimmed.includes('/')) return trimmed.split('/').pop()!.replace(/_/g, ' ')
+  return trimmed
+}
+
 function routeRunId(route?: string) {
   const match = route?.match(/^\/protocols\/([^/?#]+)\/?$/)
   if (!match) return null
@@ -86,6 +155,68 @@ function question(fields: Fields) {
 
 type Drafts = Record<string, Partial<Fields>>
 
+function HeroWave() {
+  return (
+    <div className="protocol-wave" aria-hidden="true">
+      {waveHeights.map((height, idx) => (
+        <i
+          key={idx}
+          style={{
+            height: `${height}%`,
+            animationDelay: `${(idx * 0.14).toFixed(2)}s`,
+          }}
+        />
+      ))}
+    </div>
+  )
+}
+
+function ProtocolSkeleton() {
+  return (
+    <div className="protocol-skeleton" role="status" aria-live="polite" aria-busy="true">
+      <span className="protocol-sr-only">Загружаем протокол…</span>
+      <div className="protocol-skeleton-grid" aria-hidden="true">
+        <div className="protocol-skeleton-col">
+          <div className="protocol-skel-card">
+            <div className="protocol-skel-row">
+              <span className="protocol-skel-bar protocol-skel-title" />
+              <span className="protocol-skel-pill" />
+            </div>
+            <div className="protocol-skel-bar protocol-skel-sub" />
+            <div className="protocol-skel-fields">
+              <span className="protocol-skel-input protocol-skel-wide" />
+              <span className="protocol-skel-input" />
+              <span className="protocol-skel-input" />
+            </div>
+          </div>
+          <div className="protocol-skel-card">
+            <div className="protocol-skel-row">
+              <span className="protocol-skel-bar protocol-skel-title" />
+              <span className="protocol-skel-pill" />
+            </div>
+            <div className="protocol-skel-fields">
+              <span className="protocol-skel-input protocol-skel-wide" />
+              <span className="protocol-skel-input" />
+              <span className="protocol-skel-input" />
+            </div>
+          </div>
+        </div>
+        <div className="protocol-skeleton-col">
+          <div className="protocol-skel-card">
+            <div className="protocol-skel-bar protocol-skel-heading" />
+            <div className="protocol-skel-bar protocol-skel-line" />
+            <div className="protocol-skel-bar protocol-skel-line short" />
+          </div>
+          <div className="protocol-skel-card">
+            <div className="protocol-skel-bar protocol-skel-heading" />
+            <div className="protocol-skel-bar protocol-skel-line" />
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function Row({
   action,
   draft,
@@ -115,6 +246,7 @@ function Row({
   const published = Boolean(action.taskId)
   const dirty = Boolean(draft && Object.keys(draft).length)
   const missing = question(fields)
+  const tone = published ? 'published' : dirty ? 'dirty' : missing ? 'clarify' : 'ready'
   const status = published
     ? 'Опубликовано'
     : dirty
@@ -129,16 +261,21 @@ function Row({
         ? 'Введено редактором'
         : 'Из реплики'
   return (
-    <article aria-label={action.title} data-source={source || undefined}>
+    <article aria-label={action.title} data-source={source || undefined} data-published={published || undefined}>
       <header>
         <h3>{action.title}</h3>
-        <span className="protocol-state" data-ready={published || (!dirty && !missing)} role="status">
+        <span
+          className="protocol-state"
+          data-ready={published || (!dirty && !missing)}
+          data-tone={tone}
+          role="status"
+        >
           {status}
         </span>
       </header>
-      {missing && <p>{missing}</p>}
+      {missing && <p className="protocol-question">{missing}</p>}
       {conflict && dirty && (
-        <p>
+        <p className="protocol-conflict">
           Сейчас на сервере: {action.title} · {action.assignee || 'без исполнителя'} ·{' '}
           {action.dueDate || 'без срока'}. Сверьте свои правки перед сохранением.
         </p>
@@ -180,18 +317,21 @@ function Row({
       </fieldset>
       <details open={source || undefined} data-segment={action.segmentId}>
         <summary>Исходная реплика</summary>
-        <blockquote>{action.quote}</blockquote>
-        {openSource && (
-          <p className="protocol-source-jump">
-            <button type="button" className="protocol-link-btn" onClick={openSource}>
-              Открыть в транскрипте ↗
-            </button>
-          </p>
-        )}
+        <div className="protocol-quote-box">
+          <blockquote>{action.quote}</blockquote>
+          {openSource && (
+            <p className="protocol-source-jump">
+              <button type="button" className="protocol-link-btn" onClick={openSource}>
+                Открыть в транскрипте ↗
+              </button>
+            </p>
+          )}
+        </div>
       </details>
       <footer>
         <button
           type="button"
+          className="protocol-secondary"
           disabled={disabled || published || !dirty || !fields.title.trim()}
           onClick={save}
         >
@@ -390,6 +530,7 @@ export default function LiveProtocol({
       }
     })
   }
+
   function newMeeting() {
     if (
       Object.keys(drafts).length &&
@@ -408,6 +549,21 @@ export default function LiveProtocol({
     if (restoreError) setAttempt((i) => i + 1)
     if (context?.embedded && context.navigate) {
       context.navigate('/protocols')
+    }
+  }
+
+  function openMeeting(nextId: string) {
+    if (!nextId) {
+      newMeeting()
+      return
+    }
+    remember(nextId, context?.embedded)
+    setResumeId(nextId)
+    setSourceId(null)
+    setDrafts({})
+    setChoices([])
+    if (context?.embedded && context.navigate) {
+      context.navigate('/protocols/' + encodeURIComponent(nextId))
     }
   }
 
@@ -468,24 +624,44 @@ export default function LiveProtocol({
   }
 
   const Root = context?.embedded ? 'section' : 'main'
+  const heroSubtitleParts = run
+    ? [
+        formatMeetingDate(run.meetingDate),
+        formatTimeZone(run.timeZone),
+        run.mode === 'live' ? 'Авторазбор' : 'По репликам',
+      ].filter(Boolean)
+    : []
 
   return (
     <Root className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`} aria-label="Протокол встречи">
       <div className="protocol-page" ref={area}>
         <header className="protocol-intro">
-          <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
-          <h1>{run?.meetingTitle || 'Протокол встречи'}</h1>
-          {run && (
-            <p>
-              {run.meetingDate} · {run.timeZone} · {run.mode === 'live' ? 'Разбор GigaChat' : 'Ручной разбор'}
-            </p>
-          )}
+          <div className="protocol-intro-body">
+            <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
+            <h1>{run?.meetingTitle || 'Протокол встречи'}</h1>
+            {run ? (
+              <p className="protocol-meta">{heroSubtitleParts.join(' · ')}</p>
+            ) : (
+              <p className="protocol-meta">
+                Проверьте поручения, решения и открытые вопросы по словам участников.
+              </p>
+            )}
+          </div>
+          <HeroWave />
         </header>
         <nav className="protocol-nav" aria-label="Разделы">
-          {!context?.embedded && <a href={board} onClick={followBoard}>Открыть доску</a>}
-          {!context?.embedded && <a href={demoUrl}>Пример протокола</a>}
+          {!context?.embedded && (
+            <a className="protocol-nav-link" href={board} onClick={followBoard}>
+              Открыть доску
+            </a>
+          )}
+          {!context?.embedded && (
+            <a className="protocol-nav-link" href={demoUrl}>
+              Пример протокола
+            </a>
+          )}
           {(run || (restoreError && resumeId)) && (
-            <button type="button" disabled={busy} onClick={newMeeting}>
+            <button type="button" className="protocol-secondary" disabled={busy} onClick={newMeeting}>
               Новая встреча
             </button>
           )}
@@ -494,26 +670,12 @@ export default function LiveProtocol({
               <span>Сохранённые встречи</span>
               <select
                 value={run?.runId ?? ''}
-                onChange={(e) => {
-                  const nextId = e.target.value
-                  if (!nextId) {
-                    newMeeting()
-                    return
-                  }
-                  remember(nextId, context?.embedded)
-                  setResumeId(nextId)
-                  setSourceId(null)
-                  setDrafts({})
-                  setChoices([])
-                  if (context?.embedded && context.navigate) {
-                    context.navigate('/protocols/' + encodeURIComponent(nextId))
-                  }
-                }}
+                onChange={(e) => openMeeting(e.target.value)}
               >
                 <option value="">Новая расшифровка…</option>
                 {meetings.map((m) => (
                   <option key={m.runId} value={m.runId}>
-                    {m.title} ({m.meetingDate})
+                    {m.title} ({formatMeetingDate(m.meetingDate)})
                   </option>
                 ))}
               </select>
@@ -525,96 +687,170 @@ export default function LiveProtocol({
             {error}
           </p>
         )}
-        {notice && <p role="status">{notice}</p>}
+        {notice && (
+          <p role="status" className="protocol-notice">
+            {notice}
+          </p>
+        )}
         {restoring ? (
-          <p role="status">Загружаем протокол…</p>
+          <ProtocolSkeleton />
         ) : restoreError ? (
-          <button type="button" onClick={() => setAttempt((n) => n + 1)}>
-            Повторить загрузку
-          </button>
-        ) : !run ? (
-          <form
-            className="protocol-start"
-            onSubmit={(e) => {
-              e.preventDefault()
-              start()
-            }}
-          >
-            <h2>Разбор расшифровки</h2>
-            {context?.embedded && (
-              <label className="protocol-meeting-title">
-                Название встречи (необязательно)
-                <input
-                  disabled={busy}
-                  maxLength={200}
-                  value={meetingTitle}
-                  placeholder="Например: Планёрка по запуску"
-                  onChange={(e) => setMeetingTitle(e.target.value)}
-                />
-              </label>
-            )}
-            <label>
-              Расшифровка
-              <textarea
-                disabled={busy}
-                maxLength={60000}
-                required
-                rows={7}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-              />
-            </label>
-            <div className="protocol-fields">
-              <label>
-                Дата встречи
-                <input
-                  disabled={busy}
-                  type="date"
-                  required
-                  value={meetingDate}
-                  onChange={(e) => setMeetingDate(e.target.value)}
-                />
-              </label>
-              <label>
-                Часовой пояс
-                <input disabled={busy} required value={zone} onChange={(e) => setZone(e.target.value)} />
-              </label>
-              <label>
-                Участники
-                <input
-                  disabled={busy}
-                  required
-                  value={names}
-                  aria-label="Участники"
-                  aria-describedby="replica-roster-hint"
-                  placeholder="Анна, Олег"
-                  onChange={(e) => setNames(e.target.value)}
-                />
-                <small id="replica-roster-hint">
-                  Укажите хотя бы одного участника. Имена разделяйте запятыми.
-                </small>
-              </label>
-              <label>
-                Способ разбора
-                <select
-                  disabled={busy}
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as 'live' | 'manual')}
-                >
-                  <option value="live">GigaChat</option>
-                  <option value="manual">Вручную по репликам</option>
-                </select>
-              </label>
-            </div>
-            <button className="protocol-primary" disabled={busy || !text.trim() || !participants.length}>
-              {busy ? 'Создаём черновик…' : 'Создать черновик'}
+          <div className="protocol-retry-box">
+            <button type="button" className="protocol-secondary" onClick={() => setAttempt((n) => n + 1)}>
+              Повторить загрузку
             </button>
-          </form>
+          </div>
+        ) : !run ? (
+          <div className="protocol-start-grid">
+            <form
+              className="protocol-start"
+              onSubmit={(e) => {
+                e.preventDefault()
+                start()
+              }}
+            >
+              <div className="protocol-start-head">
+                <h2>Разбор расшифровки</h2>
+                <p className="protocol-lead">
+                  Вставьте текст встречи и укажите участников — черновик поручений появится сразу после разбора.
+                </p>
+              </div>
+              {context?.embedded && (
+                <label className="protocol-meeting-title">
+                  Название встречи (необязательно)
+                  <input
+                    disabled={busy}
+                    maxLength={200}
+                    value={meetingTitle}
+                    aria-label="Название встречи (необязательно)"
+                    placeholder="Например: Планёрка по запуску"
+                    onChange={(e) => setMeetingTitle(e.target.value)}
+                  />
+                </label>
+              )}
+              <label className="protocol-transcript-field">
+                Расшифровка
+                <textarea
+                  disabled={busy}
+                  maxLength={60000}
+                  required
+                  rows={8}
+                  value={text}
+                  aria-label="Расшифровка"
+                  placeholder="Например:&#10;Анна: Отправлю клиенту обновлённую смету к пятнице.&#10;Олег: Подготовлю макет баннеров, срок уточним завтра."
+                  onChange={(e) => setText(e.target.value)}
+                />
+              </label>
+              <div className="protocol-fields">
+                <label>
+                  Дата встречи
+                  <input
+                    disabled={busy}
+                    type="date"
+                    required
+                    value={meetingDate}
+                    onChange={(e) => setMeetingDate(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Часовой пояс
+                  <input disabled={busy} required value={zone} onChange={(e) => setZone(e.target.value)} />
+                </label>
+                <label>
+                  Участники
+                  <input
+                    disabled={busy}
+                    required
+                    value={names}
+                    aria-label="Участники"
+                    aria-describedby="replica-roster-hint"
+                    placeholder="Анна, Олег"
+                    onChange={(e) => setNames(e.target.value)}
+                  />
+                  <small id="replica-roster-hint">
+                    Укажите хотя бы одного участника. Имена разделяйте запятыми.
+                  </small>
+                </label>
+                <label>
+                  Способ разбора
+                  <select
+                    disabled={busy}
+                    value={mode}
+                    onChange={(e) => setMode(e.target.value as 'live' | 'manual')}
+                  >
+                    <option value="live">Авторазбор</option>
+                    <option value="manual">По репликам</option>
+                  </select>
+                </label>
+              </div>
+              <div className="protocol-start-actions">
+                <button className="protocol-primary" disabled={busy || !text.trim() || !participants.length}>
+                  {busy ? 'Создаём черновик…' : 'Создать черновик'}
+                </button>
+              </div>
+            </form>
+            <aside className="protocol-guide" aria-label="Справка и недавние встречи">
+              {meetings.length > 0 && (
+                <section className="protocol-guide-card">
+                  <div className="protocol-section-head">
+                    <h2>Недавние встречи</h2>
+                    <span className="protocol-count">{meetings.length}</span>
+                  </div>
+                  <ul className="protocol-recent-list">
+                    {meetings.slice(0, 5).map((m) => (
+                      <li key={m.runId}>
+                        <button
+                          type="button"
+                          className="protocol-recent-item"
+                          disabled={busy}
+                          onClick={() => openMeeting(m.runId)}
+                        >
+                          <span className="protocol-recent-title">{m.title}</span>
+                          <span className="protocol-recent-meta">
+                            <span>{formatMeetingDate(m.meetingDate)}</span>
+                            {typeof m.actionCount === 'number' && (
+                              <span className="protocol-recent-badge">
+                                {typeof m.publishedCount === 'number'
+                                  ? `${m.publishedCount}/${m.actionCount}`
+                                  : m.actionCount}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              <section className="protocol-guide-card">
+                <div className="protocol-section-head">
+                  <h2>Как это работает</h2>
+                  <span className="protocol-count">3 шага</span>
+                </div>
+                <ol className="protocol-steps">
+                  {guideSteps.map((step) => (
+                    <li key={step.num}>
+                      <span className="protocol-step-num" aria-hidden="true">
+                        {step.num}
+                      </span>
+                      <div>
+                        <strong>{step.title}</strong>
+                        <p>{step.desc}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            </aside>
+          </div>
         ) : (
           <div className="protocol-layout">
-            <section>
-              <h2>Поручения</h2>
-              {!run.actions.length && <p>Поручений не найдено.</p>}
+            <section className="protocol-actions-col">
+              <div className="protocol-section-head">
+                <h2>Поручения</h2>
+                <span className="protocol-count">{run.actions.length}</span>
+              </div>
+              {!run.actions.length && <p className="protocol-empty">Поручений не найдено.</p>}
               {run.actions.map((action) => (
                 <Row
                   key={action.id}
@@ -642,29 +878,39 @@ export default function LiveProtocol({
                   }
                 />
               ))}
-              <button
-                className="protocol-primary"
-                type="button"
-                disabled={busy || !selected.length}
-                onClick={publish}
-              >
-                Опубликовать выбранные
-              </button>
+              <div className="protocol-publish-bar">
+                <button
+                  className="protocol-primary"
+                  type="button"
+                  disabled={busy || !selected.length}
+                  onClick={publish}
+                >
+                  Опубликовать выбранные
+                </button>
+                {selected.length > 0 && (
+                  <span className="protocol-publish-hint">Выбрано: {selected.length}</span>
+                )}
+              </div>
             </section>
-            <aside>
+            <aside className="protocol-sidebar">
               {[
                 { heading: 'Решения', rows: run.decisions },
                 { heading: 'Открытые вопросы', rows: run.openQuestions },
               ].map((group) => (
-                <section key={group.heading}>
-                  <h2>{group.heading}</h2>
-                  {!group.rows.length && <p>Нет записей.</p>}
+                <section key={group.heading} className="protocol-side-group">
+                  <div className="protocol-section-head">
+                    <h2>{group.heading}</h2>
+                    <span className="protocol-count">{group.rows.length}</span>
+                  </div>
+                  {!group.rows.length && <p className="protocol-empty">Нет записей.</p>}
                   {group.rows.map((item, i) => (
                     <div className="protocol-note" key={i}>
                       <p>{item.text}</p>
                       <details data-segment={item.segmentId} open={sourceId === item.segmentId || undefined}>
                         <summary>Исходная реплика</summary>
-                        <blockquote>{run.segments.find((s) => s.id === item.segmentId)?.text}</blockquote>
+                        <div className="protocol-quote-box">
+                          <blockquote>{run.segments.find((s) => s.id === item.segmentId)?.text}</blockquote>
+                        </div>
                       </details>
                     </div>
                   ))}

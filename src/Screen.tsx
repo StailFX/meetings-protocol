@@ -4,6 +4,7 @@ import sample from '../fixtures/gigachat_sample.json'
 const { decisions, proposedActions, openQuestions, clarifications } = sample.expectedAnalysis
 const participants = [...new Set(sample.segments.map(segment => segment.speaker))]
 type Proposal = (typeof proposedActions)[number]
+const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
 
 function Evidence({ segmentId }: { segmentId: string }) {
   const segment = sample.segments.find(item => item.id === segmentId)
@@ -11,7 +12,9 @@ function Evidence({ segmentId }: { segmentId: string }) {
   return (
     <details>
       <summary>Исходная реплика · {segment.speaker}</summary>
-      <blockquote>{segment.text}</blockquote>
+      <div className="protocol-quote-box">
+        <blockquote>{segment.text}</blockquote>
+      </div>
     </details>
   )
 }
@@ -42,9 +45,16 @@ function ActionEditor({ proposal }: { proposal: Proposal }) {
     <article aria-labelledby={id + '-heading'}>
       <header>
         <h3 id={id + '-heading'}>{title.trim() || 'Поручение без названия'}</h3>
-        <span className="protocol-state" data-ready={ready} role="status">{ready ? 'Готово к проверке' : 'Требует уточнения'}</span>
+        <span
+          className="protocol-state"
+          data-ready={ready}
+          data-tone={ready ? 'ready' : 'clarify'}
+          role="status"
+        >
+          {ready ? 'Готово к проверке' : 'Требует уточнения'}
+        </span>
       </header>
-      {question && <p>{question}</p>}
+      {question && <p className="protocol-question">{question}</p>}
       <div className="protocol-fields">
         <div className="protocol-title">
           <label htmlFor={id + '-title'}>Формулировка</label>
@@ -75,20 +85,35 @@ export default function Screen() {
     <main className="replica-protocol">
       <div className="protocol-page">
         <header className="protocol-intro">
-          <p>Демонстрационная встреча · 9 декабря 2026</p>
-          <h1>Протокол встречи</h1>
-          <p>Планёрка по запуску сайта</p>
+          <div className="protocol-intro-body">
+            <p className="protocol-eyebrow">Демонстрационная встреча · 9 декабря 2026</p>
+            <h1>Протокол встречи</h1>
+            <p className="protocol-meta">Планёрка по запуску сайта</p>
+          </div>
+          <div className="protocol-wave" aria-hidden="true">
+            {waveHeights.map((height, idx) => (
+              <i key={idx} style={{ height: `${height}%`, animationDelay: `${(idx * 0.14).toFixed(2)}s` }} />
+            ))}
+          </div>
         </header>
-        <p>Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления экрана.</p>
+        <p className="protocol-demo-note">
+          Проверьте поручения по исходным репликам. Правки черновика действуют до закрытия или обновления экрана.
+        </p>
         <div className="protocol-layout">
-          <section>
-            <h2>Поручения</h2>
+          <section className="protocol-actions-col">
+            <div className="protocol-section-head">
+              <h2>Поручения</h2>
+              <span className="protocol-count">{proposedActions.length}</span>
+            </div>
             {proposedActions.map(proposal => <ActionEditor key={proposal.id} proposal={proposal} />)}
           </section>
-          <aside>
+          <aside className="protocol-sidebar">
             {[{ heading: 'Решения', rows: decisions }, { heading: 'Открытые вопросы', rows: openQuestions }].map(({ heading, rows }) => (
-              <section key={heading}>
-                <h2>{heading}</h2>
+              <section key={heading} className="protocol-side-group">
+                <div className="protocol-section-head">
+                  <h2>{heading}</h2>
+                  <span className="protocol-count">{rows.length}</span>
+                </div>
                 {rows.map(item => (
                   <div key={item.segmentId} className="protocol-note">
                     <p>{item.text}</p>

@@ -306,3 +306,51 @@ test('standalone mode loads saved meetings into the picker and honors boardUrl',
   await screen.findByRole('heading', { name: 'Планёрка по смете' })
   expect(window.location.search).toBe('?runId=demo-run-m1')
 })
+
+test('formats Russian hero metadata without AI jargon and opens a recent meeting from the side guide', async () => {
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs/run-live') {
+      return response({
+        ...base,
+        runId: 'run-live',
+        mode: 'live',
+        meetingTitle: 'Планёрка по смете',
+        meetingDate: '2026-12-09',
+        timeZone: 'Europe/Moscow',
+      })
+    }
+    throw Error(path)
+  })
+  render(
+    React.createElement(LiveProtocol, {
+      context: {
+        embedded: true,
+        services: {
+          listMeetings: async () => [
+            {
+              id: 'm1',
+              runId: 'run-live',
+              title: 'Планёрка по смете',
+              meetingDate: '2026-12-09',
+              actionCount: 2,
+              publishedCount: 1,
+            },
+          ],
+        },
+      },
+    }),
+  )
+  const modeSelect = await screen.findByLabelText('Способ разбора')
+  const optionLabels = Array.from(modeSelect.options).map((o) => o.textContent)
+  expect(optionLabels).toEqual(['Авторазбор', 'По репликам'])
+  expect(document.body.textContent).not.toMatch(/GigaChat|Ручной разбор/)
+  expect(screen.getByText('Как это работает')).toBeTruthy()
+
+  const recentBtn = await screen.findByRole('button', { name: /Планёрка по смете/ })
+  fireEvent.click(recentBtn)
+
+  await screen.findByRole('heading', { name: 'Планёрка по смете' })
+  expect(screen.getByText('9 декабря 2026 · Москва · Авторазбор')).toBeTruthy()
+  expect(document.body.textContent).not.toMatch(/GigaChat|Europe\/Moscow/)
+})
