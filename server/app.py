@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import imported_meetings as imports
+from . import transcription
 from .store import FlowError, Store, phase, uid
 
 
@@ -429,7 +430,9 @@ def create_app(path=None):
                 {
                     "Access-Control-Allow-Origin": origin,
                     "Access-Control-Allow-Credentials": "true",
-                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS"
+                    if request.url.path.startswith("/api/transcriptions/")
+                    else "GET, POST, OPTIONS",
                     "Access-Control-Allow-Headers": "Content-Type, X-Replica-Session",
                     "Access-Control-Max-Age": "600",
                     "Vary": "Origin",
@@ -450,9 +453,8 @@ def create_app(path=None):
                     return add_cors_headers(JSONResponse(
                         {"detail": "Недопустимый источник запроса."}, status_code=403
                     ))
-            if (
-                request.headers.get("content-type", "").split(";")[0]
-                != "application/json"
+            if request.headers.get("content-type", "").split(";")[0] != "application/json" and not (
+                request.url.path == "/api/transcriptions"  # multipart upload, see transcription.py
             ):
                 return add_cors_headers(JSONResponse({"detail": "Ожидается JSON."}, status_code=415))
         response = await call_next(request)
@@ -605,6 +607,8 @@ def create_app(path=None):
     @app.post("/api/agendas")
     def save_agenda(command: AgendaSave, user=Depends(owner)):
         return store.save_agenda(user, command.model_dump())
+
+    app.include_router(transcription.build_router(store, owner))
 
     @app.post("/api/demo/seed")
     def seed_demo(user=Depends(owner)):
