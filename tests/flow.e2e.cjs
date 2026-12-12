@@ -9,7 +9,7 @@ async function mockEditor(page) {
   const url = process.env.F2_EDITOR_URL || 'http://127.0.0.1:5174/'
   assert.equal(new URL(url).hostname, '127.0.0.1')
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await page.route('**/src/dev.tsx', route => route.fulfill({
+  await page.route('**/src/dev.tsx*', route => route.fulfill({
     contentType: 'application/javascript',
     body: `import { mount } from '/src/entry.tsx'
       mount(document.getElementById('app'), {
