@@ -19,6 +19,7 @@
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
     "@reduxjs/toolkit": "^2.16.0",
+    "@replica/ui": "https://codeload.github.com/StailFX/meetings-ui/tar.gz/refs/tags/v0.1.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-redux": "^9.3.1"
