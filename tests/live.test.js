@@ -123,6 +123,28 @@ test('creates a manual run, saves one answer, restores the server revision and p
   expect(screen.getByRole('link', { name: 'Открыть доску' })).toBeTruthy()
 })
 
+test('keeps drafts on cancel or Escape and discards only after confirmation', async () => {
+  history.replaceState(null, '', '/?runId=run1')
+  fetch.mockImplementation(async (path) => response(path === '/api/session' ? { ok: true } : base))
+  render(React.createElement(LiveProtocol))
+  const title = within((await screen.findAllByRole('article'))[0]).getByLabelText('Формулировка')
+  fireEvent.change(title, { target: { value: 'Моя версия' } })
+  const start = screen.getByRole('button', { name: 'Новая встреча' })
+  fireEvent.click(start)
+  const dialog = () => within(screen.getByRole('alertdialog', { name: 'Открыть новую встречу?' }))
+  fireEvent.click(dialog().getByRole('button', { name: 'Отмена' }))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(title.value).toBe('Моя версия')
+  fireEvent.click(start)
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(title.value).toBe('Моя версия')
+  fireEvent.click(start)
+  fireEvent.click(dialog().getByRole('button', { name: 'Открыть без сохранения' }))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  await screen.findByLabelText('Расшифровка')
+})
+
 test('keeps unsaved input on revision conflict and shows current server values', async () => {
   history.replaceState(null, '', '/?runId=run1&segmentId=s1')
   let reads = 0
