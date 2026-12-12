@@ -3,6 +3,7 @@ import {
   Checkbox,
   Combobox,
   DatePicker,
+  Dialog,
   Disclosure,
   Select,
   TagInput,
@@ -411,6 +412,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     : !participants.length
       ? 'Укажите хотя бы одного участника.'
       : ''
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   const [drafts, setDrafts] = useState<Drafts>({})
   const [choices, setChoices] = useState<string[]>([])
   const [conflict, setConflict] = useState(false)
@@ -600,11 +602,15 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
   }
 
   function newMeeting() {
-    if (
-      Object.keys(drafts).length &&
-      !window.confirm('Открыть новую встречу и закрыть несохранённые правки?')
-    )
+    if (Object.keys(drafts).length) {
+      setConfirmDiscard(true)
       return
+    }
+    startNewMeeting()
+  }
+
+  function startNewMeeting() {
+    setConfirmDiscard(false)
     remember(null, context?.embedded)
     setResumeId(null)
     setRun(null)
@@ -708,6 +714,23 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
       className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`}
       aria-label="Протокол встречи"
     >
+      <Dialog
+        open={confirmDiscard}
+        role="alertdialog"
+        title="Открыть новую встречу?"
+        description="Несохранённые правки будут потеряны."
+        onClose={() => setConfirmDiscard(false)}
+        footer={
+          <>
+            <Button data-autofocus variant="secondary" onClick={() => setConfirmDiscard(false)}>
+              Отмена
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={startNewMeeting}>
+              Открыть без сохранения
+            </Button>
+          </>
+        }
+      />
       <ProtocolPage $embedded={Boolean(context?.embedded)} className="protocol-page" ref={area}>
         <HeroBanner className="protocol-intro">
           <HeroBody className="protocol-intro-body">
