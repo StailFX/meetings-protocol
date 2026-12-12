@@ -7,7 +7,7 @@ afterEach(() => jest.useRealTimers())
 const React = require('react')
 Object.defineProperty(global, 'crypto', { value: require('node:crypto').webcrypto, configurable: true })
 global.TextEncoder = require('node:util').TextEncoder
-const { render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
+const { act, render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
 const LiveProtocol = require('../src/LiveProtocol').default
 const { setApiBaseUrl, sessionTokenKey } = require('../src/protocolApi')
 
@@ -186,7 +186,7 @@ test('drops a definitively rejected creation and does not resubmit it on reload'
   fetch.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     posts++
-    return response({ detail: 'Неверные поля' }, 422)
+    return response({ detail: 'Неверные поля', fields: { transcript: 'Добавьте реплику.' } }, 422)
   })
   const ui = render(React.createElement(LiveProtocol))
   fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
@@ -194,17 +194,19 @@ test('drops a definitively rejected creation and does not resubmit it on reload'
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   expect((await screen.findByRole('alert')).textContent).toContain('Неверные поля')
+  expect(screen.getByLabelText('Расшифровка').getAttribute('aria-invalid')).toBe('true')
+  expect(screen.getByText('Добавьте реплику.')).toBeTruthy()
   ui.unmount()
   render(React.createElement(LiveProtocol))
   await screen.findByLabelText('Расшифровка')
   expect(posts).toBe(1)
 })
 
-test('allows an explicit manual submission after the live provider rejects a run', async () => {
+test.each([429, 503])('allows manual submission after provider error %s', async status => {
   fetch.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (JSON.parse(options.body).mode === 'live')
-      return response({ detail: 'Провайдер недоступен', code: 'provider_failed' }, 503)
+      return response({ detail: 'Провайдер недоступен', code: 'provider_failed' }, status)
     return response(base)
   })
   const first = render(React.createElement(LiveProtocol))
@@ -494,4 +496,25 @@ test('authenticated 401 delegates to host without an anonymous request', async (
   expect(onUnauthorized).toHaveBeenCalledTimes(1)
   expect(fetch).toHaveBeenCalledTimes(1)
   expect(fetch.mock.calls[0][0]).toBe('/api/runs/run1')
+})
+
+test('timeout preserves input and reports a safe error after showing progress', async () => {
+  let reject
+  fetch.mockImplementation(() => new Promise((_, fail) => { reject = fail }))
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  const transcript = await screen.findByLabelText('Расшифровка')
+  fireEvent.change(transcript, { target: { value: 'Смета' } })
+  const tags = screen.getByLabelText('Участники')
+  fireEvent.change(tags, { target: { value: 'Анна' } })
+  fireEvent.keyDown(tags, { key: 'Enter' })
+  const button = screen.getByRole('button', { name: 'Создать черновик' })
+  fireEvent.click(button)
+  expect(button.getAttribute('aria-busy')).toBe('true')
+  expect(screen.getByText(/GigaChat ищет поручения/)).toBeTruthy()
+  act(() => jest.advanceTimersByTime(5000))
+  expect(screen.getByText('Ждём черновик от сервиса…')).toBeTruthy()
+  reject(new DOMException('internal upstream message', 'TimeoutError'))
+  expect((await screen.findByRole('alert')).textContent).toContain('Сервер не ответил вовремя')
+  expect(transcript.value).toBe('Смета')
+  expect(button.hasAttribute('aria-busy')).toBe(false)
 })

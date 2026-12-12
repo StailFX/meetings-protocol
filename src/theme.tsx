@@ -131,6 +131,19 @@ export const protocolGlobalStyles = css`
     gap: 0.85rem;
   }
 
+  .replica-protocol .protocol-start-actions > button {
+    min-width: 190px;
+  }
+  .replica-protocol #protocol-start-hint {
+    flex: 1 1 210px;
+    min-height: 1.55em;
+  }
+  @media (max-width: 560px) {
+    .replica-protocol #protocol-start-hint {
+      min-height: 3.1em;
+    }
+  }
+
   /* Side Guide & Recent Meetings */
   .replica-protocol .protocol-guide {
     display: grid;
