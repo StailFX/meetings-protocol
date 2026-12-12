@@ -93,6 +93,8 @@ test('creates a manual run, saves one answer, restores the server revision and p
     throw Error(path)
   })
   const ui = render(React.createElement(LiveProtocol))
+  expect(screen.queryByRole('link', { name: 'Пример протокола' })).toBeNull()
+  expect(screen.getByRole('link', { name: 'Открыть доску' })).toBeTruthy()
   fireEvent.change(await screen.findByLabelText('Расшифровка'), {
     target: { value: 'Отправить смету.\nПодготовить макет.' },
   })

@@ -89,7 +89,6 @@ export type ProtocolContext = {
 
 export type LiveProtocolProps = {
   boardUrl?: string
-  demoUrl?: string
   aiParseEnabled?: boolean
   context?: ProtocolContext
 }
@@ -351,7 +350,7 @@ function Row({
   )
 }
 
-function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, context }: LiveProtocolProps) {
+function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolProps) {
   const authenticated = context?.auth?.mode !== 'legacy' && Boolean(context?.flags?.auth || context?.auth)
   const role = context?.auth?.role
   const canEdit = !authenticated || role === 'owner' || role === 'lead'
@@ -754,11 +753,6 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
             {!context?.embedded && (
               <Button as="a" variant="secondary" href={board} onClick={followBoard}>
                 Открыть доску
-              </Button>
-            )}
-            {!context?.embedded && (
-              <Button as="a" variant="secondary" href={demoUrl}>
-                Пример протокола
               </Button>
             )}
             {canEdit && (run || (restoreError && resumeId)) && (
