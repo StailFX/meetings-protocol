@@ -491,6 +491,8 @@ test('meeting date is keyboard accessible and required fields explain disabled s
   render(React.createElement(LiveProtocol))
   const date = await screen.findByLabelText('Дата встречи')
   expect(screen.getByText("Вставьте расшифровку встречи.")).toBeTruthy()
+  expect(date.closest('form').noValidate).toBe(true)
+  expect(screen.queryByText('Загрузить аудио')).toBeNull()
   fireEvent.click(date)
   const grid = screen.getByRole('grid')
   expect(within(grid).getAllByRole('columnheader')[0].textContent.toLowerCase()).toBe('пн')
@@ -539,4 +541,38 @@ test('timeout preserves input and reports a safe error after showing progress', 
   expect((await screen.findByRole('alert')).textContent).toContain('Сервер не ответил вовремя')
   expect(transcript.value).toBe('Смета')
   expect(button.hasAttribute('aria-busy')).toBe(false)
+})
+
+test.each(['owner', 'lead', 'legacy', 'member', 'viewer'])('audio entry for %s follows host permissions', async role => {
+  fetch.mockResolvedValue(response({ ok: true }))
+  const navigate = jest.fn()
+  const auth = role === 'legacy' ? { mode: 'legacy' } : { role }
+  render(React.createElement(LiveProtocol, { context: { embedded: true, navigate, auth } }))
+  await screen.findByText('Как это работает')
+  const upload = screen.queryByRole('button', { name: 'Загрузить аудио' })
+  if (role === 'member' || role === 'viewer') {
+    expect(upload).toBeNull()
+    return
+  }
+  expect(upload).toBeTruthy()
+  expect(document.getElementById(upload.getAttribute('aria-describedby')).textContent).toMatch(/встреч/i)
+  fireEvent.click(upload)
+  expect(navigate).toHaveBeenCalledWith('/meetings?source=audio')
+})
+
+test('host route with query keeps the new form hidden while fetching a draft', async () => {
+  let finish
+  fetch.mockReturnValue(new Promise(resolve => { finish = resolve }))
+  render(React.createElement(LiveProtocol, {
+    context: { embedded: true, auth: { role: 'lead' }, route: '/protocols/run1?source=audio' },
+  }))
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+  expect(screen.getByText('Загружаем протокол…')).toBeTruthy()
+  expect(screen.queryByText('Разбор расшифровки')).toBeNull()
+  await act(async () => finish(response(base)))
+  const card = within((await screen.findAllByRole('article'))[0])
+  fireEvent.click(card.getByLabelText('Срок'))
+  fireEvent.keyDown(card.getByRole('grid'), { key: 'ArrowRight' })
+  fireEvent.keyDown(card.getByRole('grid'), { key: 'Enter' })
+  expect(card.getByLabelText('Срок').textContent).toBe('12 декабря 2026')
 })
