@@ -839,6 +839,6 @@ def create_app(path=None):
 
     @app.post("/api/demo/seed")
     def seed_demo(member: Member = writers):
-        return store.seed_demo(member.owner)
+        return store.seed_demo(member.owner, team_members(member))
 
     return app

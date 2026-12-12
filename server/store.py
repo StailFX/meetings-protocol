@@ -564,7 +564,7 @@ class Store:
             )
             return saved
 
-    def seed_demo(self, owner):
+    def seed_demo(self, owner, members=None):
         """Idempotently load canonical TZ meetings, tasks, questions, and sample agenda."""
         demo_runs = [
             {
@@ -916,7 +916,11 @@ class Store:
                 "SELECT owner FROM runs WHERE id=?",
                 ("demo-run-m1",),
             ).fetchone()
-            pfx = f"{owner[:8]}-" if conflict and conflict[0] != owner else ""
+            pfx = ""
+            if conflict and conflict[0] != owner:
+                # Team identifiers share the same "team:" prefix.
+                prefix = hashlib.sha256(owner.encode()).hexdigest()[:16] if members is not None else owner[:8]
+                pfx = f"{prefix}-"
             if pfx:
                 for r in demo_runs:
                     r["runId"] = pfx + r["runId"]
@@ -1009,6 +1013,9 @@ class Store:
                     ),
                 )
             for t in demo_tasks:
+                assignee = _assignee_user(t, members)
+                if assignee:
+                    t["assigneeUserId"] = assignee
                 self.execute(
                     db,
                     "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
