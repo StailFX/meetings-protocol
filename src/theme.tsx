@@ -437,6 +437,11 @@ export const protocolGlobalStyles = css`
   }
 
   /* Responsive Breakpoints */
+  @media (max-width: 900px) {
+    .rp-embedded .protocol-sidebar {
+      position: static;
+    }
+  }
   @container protocol (max-width: 800px) {
     .replica-protocol .protocol-sidebar {
       position: static;
