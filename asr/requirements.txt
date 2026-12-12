@@ -1,0 +1,9 @@
+# Separate image from the protocol API: torch and GigaAM never enter server/requirements.txt.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0
+torchaudio==2.8.0
+gigaam @ git+https://github.com/salute-developers/GigaAM@323ca6982c2238f9a7dd728e769dce09e1bcb908
+numpy==2.2.6
+fastapi==0.135.1
+uvicorn==0.42.0
+pydantic==2.12.5
