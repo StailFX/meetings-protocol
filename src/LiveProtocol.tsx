@@ -11,7 +11,7 @@ import {
   TextField,
   getTimeZoneOptions,
 } from '@replica/ui'
-import { useContext, useMemo, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
 import { activeRunKey, api, ApiError, protocolCommands, setApiBaseUrl } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
@@ -168,7 +168,7 @@ function formatTimeZone(tz: string): string {
 }
 
 function routeRunId(route?: string) {
-  const match = route?.match(/^\/protocols\/([^/?#]+)\/?$/)
+  const match = route?.split(/[?#]/, 1)[0]?.match(/^\/protocols\/([^/?#]+)\/?$/)
   if (!match) return null
   try {
     return decodeURIComponent(match[1])
@@ -289,7 +289,7 @@ function Row({
           {action.dueDate || 'без срока'}. Сверьте свои правки перед сохранением.
         </p>
       )}
-      <fieldset className="protocol-fields" disabled={disabled || published}>
+      <fieldset aria-label="Детали поручения" className="protocol-fields" disabled={disabled || published}>
         <TextField
           className="protocol-title"
           label="Формулировка"
@@ -436,17 +436,27 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     }
   }, [dispatch, propAiParseEnabled, storeAiParseEnabled])
 
-  const refreshMeetings = () => {
+  const refreshMeetings = async (active = () => true) => {
     if (!context?.services?.listMeetings) return
-    void context.services
-      .listMeetings()
-      .then((list) => dispatch(setRuns(list)))
-      .catch(() => {})
+    // The optional picker must not strand the editor if the host stops responding.
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      const list = await Promise.race([
+        context.services.listMeetings(),
+        new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 8000) }),
+      ])
+      if (list && active()) dispatch(setRuns(list))
+    } catch {
+      // The form and direct run links still work without the picker.
+    } finally {
+      clearTimeout(timeout)
+    }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requested = routeRunId(context?.route)
     if (requested && requested !== resumeId && requested !== run?.runId) {
+      setRestoring(true)
       setResumeId(requested)
       dispatch(setSelectedRunId(requested))
     }
@@ -464,7 +474,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
     ;(async () => {
       if (!authenticated) await api('/session')
       if (!active) return
-      refreshMeetings()
+      const picker = refreshMeetings(() => active)
       const pending = canEdit ? pendingCommand() : null
       let target = resumeId
       const saved = pending?.path === '/runs' ? pending.body : canEdit && !target ? rejectedInput() : null
@@ -493,6 +503,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
       const restored = target
         ? await api<Run>('/runs/' + encodeURIComponent(target), undefined, onUnauthorized)
         : null
+      await picker
       if (active) {
         setRun(restored)
         dispatch(setSelectedRunId(restored?.runId ?? null))
@@ -631,6 +642,8 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
       newMeeting()
       return
     }
+    if (nextId === run?.runId || nextId === resumeId) return
+    setRestoring(true)
     remember(nextId, context?.embedded)
     setResumeId(nextId)
     dispatch(setSelectedRunId(nextId))
@@ -762,7 +775,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
               Новая встреча
             </Button>
           )}
-          {meetings.length > 0 && (
+          {!restoring && meetings.length > 0 && (
             <Select
               className="protocol-picker"
               label="Сохранённые встречи"
@@ -807,6 +820,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
           <StartGrid className="protocol-start-grid">
             {canEdit && (
               <FormPanel
+                noValidate
                 className="protocol-start"
                 onChange={clearFieldErrors}
                 onSubmit={(e) => {
@@ -817,10 +831,25 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                 <div className="protocol-start-head">
                   <h2>Разбор расшифровки</h2>
                   <p className="protocol-lead">
-                    Вставьте текст встречи и укажите участников — черновик поручений появится сразу после
-                    разбора.
+                    Вставьте текст встречи и укажите участников. Перед публикацией вы сможете проверить поручения.
                   </p>
                 </div>
+                {context?.navigate && (
+                  <div className="protocol-audio">
+                    <Button
+                      type="button"
+                      variant="primary"
+                      disabled={busy}
+                      aria-describedby="protocol-audio-hint"
+                      onClick={() => context.navigate?.('/meetings?source=audio')}
+                    >
+                      Загрузить аудио
+                    </Button>
+                    <span id="protocol-audio-hint">
+                      Добавьте запись в разделе «Встречи», чтобы получить расшифровку.
+                    </span>
+                  </div>
+                )}
                 <TextField
                   className="protocol-meeting-title"
                   label="Название встречи (необязательно)"
@@ -837,7 +866,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
                   disabled={busy}
                   maxLength={60000}
                   autosize
-                  minRows={6}
+                  minRows={5}
                   maxRows={16}
                   value={text}
                   onValueChange={setText}
@@ -925,7 +954,7 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
               </FormPanel>
             )}
             <aside className="protocol-guide" aria-label="Справка и недавние встречи">
-              {meetings.length > 0 && (
+              {!restoring && meetings.length > 0 && (
                 <PanelCard className="protocol-guide-card">
                   <SectionHead className="protocol-section-head">
                     <h2>Недавние встречи</h2>

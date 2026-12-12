@@ -99,10 +99,16 @@ export const protocolGlobalStyles = css`
   .replica-protocol [role='dialog'] {
     max-width: calc(100vw - 24px);
   }
-  @media (max-width: 390px) {
-    .replica-protocol [role='dialog'] {
+  @media (max-width: 480px) {
+    .replica-protocol [role='dialog'][data-placement] {
       left: 50%;
       translate: -50% 0;
+    }
+  }
+  @media (min-width: 701px) {
+    .replica-protocol article [role='dialog'][data-placement] {
+      left: auto;
+      right: 0;
     }
   }
   .replica-protocol .protocol-retry-box {
@@ -110,22 +116,34 @@ export const protocolGlobalStyles = css`
   }
 
   /* Start Form Details */
-  .replica-protocol .protocol-start-head {
-    margin-bottom: 1.25rem;
+  .replica-protocol .protocol-audio {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    padding: 16px;
+    border-radius: 12px;
+    background: #edf6ef;
+    color: #295547;
+    font-size: 0.9rem;
+  }
+  .replica-protocol #protocol-audio-hint {
+    flex: 1 1 220px;
   }
   .replica-protocol .protocol-lead {
     margin: 0.35rem 0 0;
     color: ${protocolTheme.muted};
     font-size: 0.92rem;
   }
-  .replica-protocol .protocol-meeting-title {
-    margin-bottom: 1rem;
+  .replica-protocol .protocol-start .protocol-fields {
+    margin: 0;
   }
   .replica-protocol .protocol-start-actions {
     flex-wrap: wrap;
     font-size: 0.88rem;
     color: #466157;
-    margin-top: 1.25rem;
+    border-top: 1px solid #dfeae2;
+    padding-top: 18px;
     display: flex;
     align-items: center;
     gap: 0.85rem;
@@ -139,8 +157,12 @@ export const protocolGlobalStyles = css`
     min-height: 1.55em;
   }
   @media (max-width: 560px) {
-    .replica-protocol #protocol-start-hint {
-      min-height: 3.1em;
+    .replica-protocol :is(.protocol-audio, .protocol-start-actions, article footer, .protocol-publish-bar) > button {
+      width: 100%;
+      min-width: 0;
+    }
+    .replica-protocol #protocol-start-hint:empty {
+      display: none;
     }
   }
 
@@ -321,6 +343,10 @@ export const protocolGlobalStyles = css`
     min-width: 0;
   }
   .replica-protocol .protocol-fields {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    align-items: start;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.95rem 1rem;
@@ -384,6 +410,7 @@ export const protocolGlobalStyles = css`
 
   /* Reduced Motion */
   @media (prefers-reduced-motion: reduce) {
+    .replica-protocol [data-placement],
     .replica-protocol .protocol-start-grid,
     .replica-protocol .protocol-layout,
     .replica-protocol article,

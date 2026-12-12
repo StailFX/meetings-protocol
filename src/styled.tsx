@@ -161,6 +161,10 @@ export const ActionBar = styled.nav`
   &:empty {
     display: none;
   }
+
+  &:empty + * {
+    margin-top: 20px;
+  }
 `
 
 export const AlertBanner = styled.p`
@@ -207,12 +211,20 @@ export const StartGrid = styled.div`
   animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   @media (max-width: 960px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
 `
 
 export const FormPanel = styled.form`
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(16px, 2vw, 22px);
+
+  textarea {
+    resize: none;
+  }
+
   width: 100%;
   min-width: 0;
   background: ${({ theme }) => resolveTheme(theme).surface};
@@ -246,7 +258,7 @@ export const ProtocolLayout = styled.div`
   animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   @media (max-width: 920px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
 `
@@ -261,10 +273,14 @@ export const ActionCard = styled.article`
   transition: ${transition(['border-color', 'box-shadow', 'transform'])};
   animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
+  &:focus-within,
   &:hover {
-    border-color: #b7cabd;
+    border-color: #8ab3a4;
     box-shadow: 0 2px 6px rgba(16, 63, 54, 0.06), 0 12px 26px rgba(16, 63, 54, 0.06);
-    transform: translateY(-1px);
+  }
+
+  &[data-published], &:has(.protocol-state[data-tone='ready']) {
+    border-inline-start: 4px solid #388462;
   }
 
   &[data-source] {
@@ -367,7 +383,7 @@ const SkeletonGrid = styled.div`
   gap: 24px;
 
   @media (max-width: 920px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
 `
