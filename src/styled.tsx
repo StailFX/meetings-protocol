@@ -9,14 +9,12 @@ const ignoreTransientProps = {
   shouldForwardProp: (prop: string) => prop !== 'as' && !prop.startsWith('$'),
 }
 
-export const protocolFadeUp = keyframes`
+export const protocolFadeIn = keyframes`
   from {
-    opacity: 0;
-    transform: translateY(10px);
+    opacity: 0.8;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 `
 
@@ -51,16 +49,17 @@ export const ProtocolSurface = styled('main', ignoreTransientProps)<{ $embedded?
 export const ProtocolPage = styled('div', ignoreTransientProps)<{ $embedded?: boolean }>`
   max-width: ${({ $embedded }) => ($embedded ? 'none' : '1180px')};
   margin: 0 auto;
+  container: protocol / inline-size;
 `
 
 export const HeroBanner = styled.header`
   position: relative;
   overflow: hidden;
-  padding: clamp(22px, 3vw, 34px) clamp(22px, 3.2vw, 36px);
+  padding: 24px 32px;
   border-radius: 18px;
   background: linear-gradient(155deg, #0d332c 0%, #13463c 60%, #195549 100%);
   color: ${({ theme }) => resolveTheme(theme).surface};
-  box-shadow: 0 2px 6px rgba(13, 51, 44, 0.14), 0 12px 30px rgba(13, 51, 44, 0.12);
+  box-shadow: 0 4px 16px rgba(13, 51, 44, 0.08);
 
   &::before {
     content: '';
@@ -75,7 +74,7 @@ export const HeroBanner = styled.header`
   }
 
   @media (max-width: 560px) {
-    padding: 20px 18px;
+    padding: 16px;
     border-radius: 15px;
   }
 `
@@ -83,7 +82,7 @@ export const HeroBanner = styled.header`
 export const HeroBody = styled.div`
   position: relative;
   z-index: 1;
-  max-width: 72%;
+  max-width: calc(100% - 216px);
 
   @media (max-width: 560px) {
     max-width: 100%;
@@ -93,16 +92,16 @@ export const HeroBody = styled.div`
 export const HeroEyebrow = styled.p`
   text-transform: uppercase;
   letter-spacing: 0.12em;
-  font-size: 0.72rem;
+  font-size: 11px;
   font-weight: 700;
   color: #c4e6b7;
   margin-bottom: 0.4rem !important;
 `
 
 export const HeroMeta = styled.p`
-  margin-top: 0.65rem !important;
+  margin-top: 8px !important;
   color: #d7ecdf;
-  font-size: 0.92rem;
+  font-size: 14px;
   line-height: 1.45;
 `
 
@@ -153,47 +152,51 @@ export function HeroWave() {
 
 export const ActionBar = styled.nav`
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 0.65rem 0.85rem;
-  margin: 1.15rem 0 1.25rem;
+  gap: 12px;
+  min-width: 0;
+  align-items: flex-end;
+  justify-content: flex-start;
+  width: max-content;
+  max-width: 100%;
+  margin-left: auto;
+
+  @media (max-width: 700px) {
+    width: 100%;
+  }
 
   &:empty {
     display: none;
   }
-
-  &:empty + * {
-    margin-top: 20px;
-  }
 `
 
 export const AlertBanner = styled.p`
-  margin: 0 0 1rem;
-  padding: 0.8rem 1rem;
+  margin: 0 0 16px;
+  padding: 12px 16px;
   border-radius: 12px;
   border: 1px solid #f0c9ba;
   border-left: 4px solid ${({ theme }) => resolveTheme(theme).coral};
   background: #fff3ed;
   color: #6d2612;
-  font-size: 0.92rem;
+  font-size: 14px;
 `
 
 export const NoticeBanner = styled.p`
-  margin: 0 0 1rem;
-  padding: 0.78rem 1rem;
+  margin: 0 0 16px;
+  padding: 12px 16px;
   border-radius: 12px;
   border: 1px solid #cce3be;
   border-left: 4px solid #2b7548;
   background: #eff7e8;
   color: #173c2b;
-  font-size: 0.92rem;
+  font-size: 14px;
   font-weight: 550;
-  animation: ${protocolFadeUp} 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ${protocolFadeIn} 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
 `
 
 export const FlagNoticeBanner = styled.p`
   margin: 0.25rem 0 0;
-  padding: 0.64rem 0.88rem;
+  padding: 12px 16px;
   border-radius: 10px;
   border: 1px solid #d5e2d2;
   border-left: 3px solid ${({ theme }) => resolveTheme(theme).pine};
@@ -206,20 +209,20 @@ export const FlagNoticeBanner = styled.p`
 export const StartGrid = styled.div`
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr);
-  gap: 24px;
+  gap: 20px;
   align-items: start;
-  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
+  animation: ${protocolFadeIn} ${motion.base} ${motion.easing} backwards;
 
-  @media (max-width: 960px) {
+  @container protocol (max-width: 840px) {
     grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
+    gap: 16px;
   }
 `
 
 export const FormPanel = styled.form`
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: clamp(16px, 2vw, 22px);
+  gap: 16px;
 
   textarea {
     resize: none;
@@ -228,7 +231,7 @@ export const FormPanel = styled.form`
   width: 100%;
   min-width: 0;
   background: ${({ theme }) => resolveTheme(theme).surface};
-  padding: clamp(20px, 3vw, 32px);
+  padding: 24px;
   border: 1px solid #d5dfd4;
   border-radius: 16px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 8px 24px rgba(16, 63, 54, 0.04);
@@ -242,7 +245,7 @@ export const PanelCard = styled.section`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #d5dfd4;
   border-radius: 16px;
-  padding: 20px;
+  padding: 24px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.03), 0 6px 18px rgba(16, 63, 54, 0.035);
 
   @media (max-width: 560px) {
@@ -253,13 +256,13 @@ export const PanelCard = styled.section`
 export const ProtocolLayout = styled.div`
   display: grid;
   grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
-  gap: 24px;
+  gap: 20px;
   align-items: start;
-  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
+  animation: ${protocolFadeIn} ${motion.base} ${motion.easing} backwards;
 
-  @media (max-width: 920px) {
+  @container protocol (max-width: 800px) {
     grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
+    gap: 16px;
   }
 `
 
@@ -267,11 +270,13 @@ export const ActionCard = styled.article`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #d5dfd4;
   border-radius: 15px;
-  padding: 20px 22px;
-  margin-bottom: 14px;
+  padding: 24px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
-  transition: ${transition(['border-color', 'box-shadow', 'transform'])};
-  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
+  transition: ${transition(['border-color', 'box-shadow'], 'fast')};
+
+  & + & {
+    margin-top: 16px;
+  }
 
   &:focus-within,
   &:hover {
@@ -280,7 +285,7 @@ export const ActionCard = styled.article`
   }
 
   &[data-published], &:has(.protocol-state[data-tone='ready']) {
-    border-inline-start: 4px solid #388462;
+    background-image: linear-gradient(to right, #388462 4px, transparent 4px);
   }
 
   &[data-source] {
@@ -289,7 +294,7 @@ export const ActionCard = styled.article`
   }
 
   &[data-published='true'] {
-    background: #fcfdf9;
+    background-color: #fcfdf9;
     border-color: #cbe0c5;
   }
 
@@ -298,16 +303,16 @@ export const ActionCard = styled.article`
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.55rem 0.75rem;
+    gap: 8px 12px;
   }
 
   footer {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 0.75rem 1.25rem;
-    margin: 1rem 0 0;
-    padding-top: 0.9rem;
+    gap: 12px 20px;
+    margin: 16px 0 0;
+    padding-top: 16px;
     border-top: 1px solid #edf2ea;
   }
 
@@ -320,11 +325,15 @@ export const SidebarNoteCard = styled.div`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #d5dfd4;
   border-radius: 15px;
-  padding: 16px 18px;
-  margin-bottom: 14px;
+  padding: 24px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
-  transition: ${transition(['border-color', 'box-shadow', 'transform'])};
-  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+
+  & + & {
+    margin-top: 16px;
+  }
 
   > p {
     margin: 0;
@@ -340,8 +349,8 @@ export const SidebarNoteCard = styled.div`
 `
 
 export const QuoteBox = styled.div`
-  margin-top: 0.55rem;
-  padding: 14px 16px;
+  margin-top: 8px;
+  padding: 16px;
   border-radius: 12px;
   background: #f1f5e9;
   border: 1px solid #e0e9d4;
@@ -351,16 +360,18 @@ export const SectionHead = styled.div`
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  margin: 0 0 0.85rem;
+  gap: 12px;
+  margin: 0 0 16px;
 `
 
 export const CountBadge = styled.span`
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 1.75rem;
-  padding: 0.16rem 0.58rem;
+  min-width: 24px;
+  min-height: 24px;
+  white-space: nowrap;
+  padding: 2px 8px;
   border-radius: 99px;
   background: #eaf0e4;
   color: #3f5a50;
@@ -373,24 +384,24 @@ export const PublishBar = styled.div`
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.85rem;
-  margin-top: 1.1rem;
+  gap: 12px;
+  margin-top: 16px;
 `
 
 const SkeletonGrid = styled.div`
   display: grid;
   grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
-  gap: 24px;
+  gap: 20px;
 
-  @media (max-width: 920px) {
+  @container protocol (max-width: 800px) {
     grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
+    gap: 16px;
   }
 `
 
 const SkeletonCol = styled.div`
   display: grid;
-  gap: 14px;
+  gap: 16px;
   align-content: start;
 `
 
@@ -398,7 +409,7 @@ const SkeletonCard = styled.div`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #dde5dc;
   border-radius: 15px;
-  padding: 20px 22px;
+  padding: 24px;
   display: grid;
   gap: 12px;
 `

@@ -46,7 +46,6 @@ import {
   FormPanel,
   HeroBanner,
   HeroBody,
-  HeroEyebrow,
   HeroMeta,
   HeroWave,
   NoticeBanner,
@@ -745,53 +744,55 @@ function LiveProtocolInner({ boardUrl, demoUrl = '?demo=1', aiParseEnabled, cont
         }
       />
       <ProtocolPage $embedded={Boolean(context?.embedded)} className="protocol-page" ref={area}>
-        <HeroBanner className="protocol-intro">
-          <HeroBody className="protocol-intro-body">
-            <HeroEyebrow className="protocol-eyebrow">Реплика / Разбор встречи</HeroEyebrow>
-            <h1>{run?.meetingTitle || 'Протокол встречи'}</h1>
-            {run ? (
-              <HeroMeta className="protocol-meta">{heroSubtitleParts.join(' · ')}</HeroMeta>
-            ) : (
-              <HeroMeta className="protocol-meta">
-                Проверьте поручения, решения и открытые вопросы по словам участников.
-              </HeroMeta>
+        <header className="protocol-intro protocol-page-head">
+          <div className="protocol-heading">
+            <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
+            <h1>Протокол встречи</h1>
+            <p className="protocol-lead">Проверьте поручения, решения и открытые вопросы по словам участников.</p>
+          </div>
+          <ActionBar className="protocol-nav" aria-label="Разделы">
+            {!context?.embedded && (
+              <Button as="a" variant="secondary" href={board} onClick={followBoard}>
+                Открыть доску
+              </Button>
             )}
-          </HeroBody>
-          <HeroWave />
-        </HeroBanner>
-        <ActionBar className="protocol-nav" aria-label="Разделы">
-          {!context?.embedded && (
-            <Button as="a" variant="secondary" href={board} onClick={followBoard}>
-              Открыть доску
-            </Button>
-          )}
-          {!context?.embedded && (
-            <Button as="a" variant="secondary" href={demoUrl}>
-              Пример протокола
-            </Button>
-          )}
-          {canEdit && (run || (restoreError && resumeId)) && (
-            <Button type="button" variant="secondary" disabled={busy} onClick={newMeeting}>
-              Новая встреча
-            </Button>
-          )}
-          {!restoring && meetings.length > 0 && (
-            <Select
-              className="protocol-picker"
-              label="Сохранённые встречи"
-              disabled={busy}
-              value={run?.runId ?? selectedRunId ?? ''}
-              onChange={openMeeting}
-              options={[
-                { value: '', label: 'Новая расшифровка…' },
-                ...meetings.map((m) => ({
-                  value: m.runId,
-                  label: m.title + ' (' + formatMeetingDate(m.meetingDate) + ')',
-                })),
-              ]}
-            />
-          )}
-        </ActionBar>
+            {!context?.embedded && (
+              <Button as="a" variant="secondary" href={demoUrl}>
+                Пример протокола
+              </Button>
+            )}
+            {canEdit && (run || (restoreError && resumeId)) && (
+              <Button type="button" variant="secondary" disabled={busy} onClick={newMeeting}>
+                Новая встреча
+              </Button>
+            )}
+            {!restoring && meetings.length > 0 && (
+              <Select
+                className="protocol-picker"
+                label="Сохранённые встречи"
+                disabled={busy}
+                value={run?.runId ?? selectedRunId ?? ''}
+                onChange={openMeeting}
+                options={[
+                  { value: '', label: 'Новая расшифровка…' },
+                  ...meetings.map((m) => ({
+                    value: m.runId,
+                    label: m.title + ' (' + formatMeetingDate(m.meetingDate) + ')',
+                  })),
+                ]}
+              />
+            )}
+          </ActionBar>
+        </header>
+        {run && !restoring && (
+          <HeroBanner className="protocol-meeting">
+            <HeroBody>
+              <h2>{run.meetingTitle || 'Встреча без названия'}</h2>
+              <HeroMeta className="protocol-meta">{heroSubtitleParts.join(' · ')}</HeroMeta>
+            </HeroBody>
+            <HeroWave />
+          </HeroBanner>
+        )}
         {!canEdit && (
           <NoticeBanner role="note">
             Только чтение. Создавать черновики, отвечать агенту и публиковать поручения могут владелец и

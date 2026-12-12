@@ -54,24 +54,57 @@ export const protocolGlobalStyles = css`
   }
 
   /* Headings & Section Copy */
+  .replica-protocol .protocol-page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 16px 20px;
+    margin-bottom: 20px;
+  }
+  .replica-protocol .protocol-heading {
+    flex: 1 1 360px;
+    min-width: 0;
+  }
+  .replica-protocol .protocol-heading .protocol-eyebrow {
+    margin: 0 0 8px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.4;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: ${protocolTheme.muted};
+  }
   .replica-protocol h1 {
-    margin: 4px 0 0;
-    font-size: clamp(1.75rem, 3vw, 2.55rem);
-    font-weight: 680;
-    letter-spacing: -0.04em;
-    line-height: 1.1;
+    margin: 0;
+    font-size: clamp(30px, 4vw, 44px);
+    font-weight: 700;
+    letter-spacing: -0.045em;
+    line-height: 1.12;
     overflow-wrap: anywhere;
   }
-  .replica-protocol h2:not([aria-live]) {
-    font-size: 1.2rem;
-    font-weight: 680;
+  .replica-protocol .protocol-meeting {
+    margin-bottom: 20px;
+  }
+  .replica-protocol .protocol-meeting h2 {
+    margin: 0;
+    font-size: clamp(24px, 3vw, 36px);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+    color: inherit;
+  }
+  .replica-protocol :is(.protocol-section-head, .protocol-start-head) h2 {
+    font-size: 20px;
+    line-height: 1.25;
+    font-weight: 700;
     letter-spacing: -0.03em;
     margin: 0;
     color: #132c26;
   }
   .replica-protocol h3 {
     margin: 0;
-    font-size: 1.06rem;
+    font-size: 17px;
     font-weight: 650;
     letter-spacing: -0.02em;
     line-height: 1.32;
@@ -79,14 +112,19 @@ export const protocolGlobalStyles = css`
     overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-demo-note {
-    margin: 1rem 0 1.25rem;
+    margin: 16px 0 20px;
     color: ${protocolTheme.muted};
-    font-size: 0.92rem;
+    font-size: 14px;
   }
 
   .replica-protocol .protocol-picker {
-    margin-left: auto;
-    width: min(100%, 300px);
+    width: 300px;
+    max-width: 100%;
+  }
+  @container protocol (max-width: 840px) {
+    .replica-protocol .protocol-nav {
+      margin-left: 0;
+    }
   }
   .replica-protocol .protocol-nav:has([aria-expanded='true']),
   .replica-protocol article:has([aria-haspopup][aria-expanded='true']) {
@@ -112,7 +150,7 @@ export const protocolGlobalStyles = css`
     }
   }
   .replica-protocol .protocol-retry-box {
-    margin-top: 1rem;
+    margin-top: 16px;
   }
 
   /* Start Form Details */
@@ -125,28 +163,28 @@ export const protocolGlobalStyles = css`
     border-radius: 12px;
     background: #edf6ef;
     color: #295547;
-    font-size: 0.9rem;
+    font-size: 14px;
   }
   .replica-protocol #protocol-audio-hint {
     flex: 1 1 220px;
   }
   .replica-protocol .protocol-lead {
-    margin: 0.35rem 0 0;
+    margin: 8px 0 0;
     color: ${protocolTheme.muted};
-    font-size: 0.92rem;
+    font-size: 14px;
   }
   .replica-protocol .protocol-start .protocol-fields {
     margin: 0;
   }
   .replica-protocol .protocol-start-actions {
     flex-wrap: wrap;
-    font-size: 0.88rem;
+    font-size: 13px;
     color: #466157;
     border-top: 1px solid #dfeae2;
-    padding-top: 18px;
+    padding-top: 16px;
     display: flex;
     align-items: center;
-    gap: 0.85rem;
+    gap: 12px;
   }
 
   .replica-protocol .protocol-start-actions > button {
@@ -157,7 +195,7 @@ export const protocolGlobalStyles = css`
     min-height: 1.55em;
   }
   @media (max-width: 560px) {
-    .replica-protocol :is(.protocol-audio, .protocol-start-actions, article footer, .protocol-publish-bar) > button {
+    .replica-protocol :is(.protocol-audio, .protocol-start-actions, article footer, .protocol-publish-bar, .protocol-nav) > button {
       width: 100%;
       min-width: 0;
     }
@@ -169,7 +207,7 @@ export const protocolGlobalStyles = css`
   /* Side Guide & Recent Meetings */
   .replica-protocol .protocol-guide {
     display: grid;
-    gap: 16px;
+    gap: 20px;
     align-content: start;
     min-width: 0;
   }
@@ -180,28 +218,36 @@ export const protocolGlobalStyles = css`
     display: grid;
     gap: 8px;
   }
+  .replica-protocol .protocol-recent-list li {
+    min-width: 0;
+  }
   .replica-protocol .protocol-recent-item {
     width: 100%;
     min-height: 0;
-    padding: 11px 13px;
+    padding: 12px;
     border-radius: 11px;
     border: 1px solid #e2eae0;
     background: ${protocolTheme.surfaceSoft};
     color: ${protocolTheme.ink};
     text-align: left;
-    display: grid;
-    gap: 4px;
-    transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+    white-space: normal;
+    line-height: 1.4;
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
   }
-  .replica-protocol .protocol-recent-item:hover:not(:disabled) {
+  .replica-protocol .protocol-recent-item > span {
+    display: grid;
+    width: 100%;
+    min-width: 0;
+    gap: 8px;
+  }
+  .replica-protocol .protocol-recent-item:hover:not([aria-disabled='true']) {
     background: #f1f6ee;
     border-color: #b7cbbd;
-    transform: translateY(-1px);
     box-shadow: 0 3px 10px rgba(16, 63, 54, 0.06);
   }
   .replica-protocol .protocol-recent-title {
     font-weight: 620;
-    font-size: 0.92rem;
+    font-size: 14px;
     color: #132c26;
     overflow-wrap: anywhere;
   }
@@ -227,7 +273,7 @@ export const protocolGlobalStyles = css`
     margin: 0;
     padding: 0;
     display: grid;
-    gap: 14px;
+    gap: 16px;
   }
   .replica-protocol .protocol-steps li {
     display: grid;
@@ -249,10 +295,10 @@ export const protocolGlobalStyles = css`
   }
   .replica-protocol .protocol-steps strong {
     display: block;
-    font-size: 0.9rem;
+    font-size: 14px;
     font-weight: 640;
     color: #142f29;
-    margin-bottom: 2px;
+    margin-bottom: 4px;
   }
   .replica-protocol .protocol-steps p {
     margin: 0;
@@ -272,14 +318,17 @@ export const protocolGlobalStyles = css`
     display: grid;
     gap: 20px;
   }
+  .rp-embedded .protocol-sidebar {
+    top: 88px;
+  }
   .replica-protocol .protocol-empty {
-    margin: 0 0 12px;
+    margin: 0;
     padding: 14px 16px;
     border-radius: 12px;
     border: 1px dashed #cdd9ce;
     background: ${protocolTheme.surfaceSoft};
     color: ${protocolTheme.muted};
-    font-size: 0.9rem;
+    font-size: 14px;
   }
 
   /* Status Pills & Inline Callouts */
@@ -287,14 +336,14 @@ export const protocolGlobalStyles = css`
     display: inline-flex;
     align-items: center;
     border-radius: 99px;
-    padding: 0.24rem 0.72rem;
+    padding: 4px 12px;
     font-size: 0.77rem;
     font-weight: 650;
     line-height: 1.25;
     background: #fff0d6;
     color: #795214;
     border: 1px solid #f0d7a8;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-state[data-ready='true'],
   .replica-protocol .protocol-state[data-tone='ready'] {
@@ -318,17 +367,17 @@ export const protocolGlobalStyles = css`
     border-color: #f0d7a8;
   }
   .replica-protocol .protocol-question {
-    margin: 0.75rem 0 0;
-    padding: 0.58rem 0.85rem;
+    margin: 12px 0 0;
+    padding: 12px 16px;
     border-radius: 10px;
     background: #fcf6e8;
     border-left: 3px solid ${protocolTheme.amber};
     color: #6b4912;
-    font-size: 0.88rem;
+    font-size: 13px;
   }
   .replica-protocol .protocol-conflict {
-    margin: 0.75rem 0 0;
-    padding: 0.65rem 0.85rem;
+    margin: 12px 0 0;
+    padding: 12px 16px;
     border-radius: 10px;
     background: #fff2ec;
     border-left: 3px solid ${protocolTheme.coral};
@@ -349,8 +398,8 @@ export const protocolGlobalStyles = css`
     align-items: start;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.95rem 1rem;
-    margin: 1rem 0;
+    gap: 16px;
+    margin: 16px 0;
   }
   .replica-protocol .protocol-title {
     grid-column: 1 / -1;
@@ -383,28 +432,35 @@ export const protocolGlobalStyles = css`
     margin: -1px;
     overflow: hidden;
     clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     border: 0;
   }
 
   /* Responsive Breakpoints */
-  @media (max-width: 920px) {
+  @container protocol (max-width: 800px) {
     .replica-protocol .protocol-sidebar {
       position: static;
     }
   }
   @media (max-width: 700px) {
+    .replica-protocol .protocol-guide,
+    .replica-protocol .protocol-sidebar {
+      gap: 16px;
+    }
+    .replica-protocol .protocol-page-head,
+    .replica-protocol .protocol-meeting {
+      margin-bottom: 16px;
+    }
     .replica-protocol .protocol-fields,
     .replica-protocol .protocol-skel-fields {
       grid-template-columns: 1fr;
-      gap: 0.75rem;
+      gap: 16px;
     }
     .replica-protocol .protocol-picker {
-      margin-left: 0;
       width: 100%;
       flex-direction: column;
       align-items: stretch;
-      gap: 0.35rem;
+      gap: 8px;
     }
   }
 
