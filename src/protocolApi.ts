@@ -1,3 +1,7 @@
+import { ApiError, createApiClient } from '@replica/ui/api'
+
+export { ApiError }
+
 export type Fields = { title: string; assignee: string | null; dueDate: string | null }
 export type Action = Fields & {
   id: string
@@ -84,47 +88,27 @@ function writeSessionToken(token: string | null): void {
   }
 }
 
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public code?: string,
-  ) {
-    super(message)
-  }
+function client(baseUrl: string, onUnauthorized?: () => void, renew = false, force = false) {
+  return createApiClient({
+    baseUrl,
+    credentials: isCrossOrigin(baseUrl) ? 'include' : 'same-origin',
+    getSessionToken: force ? undefined : readSessionToken,
+    timeoutMs: { read: 15000, write: 100000 },
+    fetch: (url, options) => fetch(url, { ...options, cache: 'no-store' }),
+    onUnauthorized,
+    legacyAnonymousSession: renew,
+    renewAnonymousSession: () => ensureSession(true),
+  })
 }
 
-async function fetchJson(url: string, options: RequestInit): Promise<{ response: Response; value: any }> {
-  let response: Response
-  try {
-    response = await fetch(url, options)
-  } catch {
-    throw new ApiError(0, 'Нет связи с сервисом протокола. Проверьте подключение и повторите запрос.')
-  }
-  const value = await response.json().catch(() => null)
-  return { response, value }
-}
-
-async function fetchSession(baseUrl: string, force: boolean): Promise<{ ok: boolean; sessionToken?: string }> {
-  const crossOrigin = isCrossOrigin(baseUrl)
-  const options: RequestInit = {
-    credentials: crossOrigin ? 'include' : 'same-origin',
-    cache: 'no-store',
-  }
-  if (!force) {
-    const existing = readSessionToken()
-    if (existing) options.headers = { 'X-Replica-Session': existing }
-  }
-  const { response, value } = await fetchJson(baseUrl + '/session', options)
-  if (!response.ok || value === null) {
-    const message = typeof value?.detail === 'string' ? value.detail : 'Сервис протокола не вернул результат.'
-    throw new ApiError(response.status, message, typeof value?.code === 'string' ? value.code : undefined)
-  }
-  if (typeof value.sessionToken === 'string' && value.sessionToken) {
-    writeSessionToken(value.sessionToken)
-  }
+async function fetchSession(baseUrl: string, force: boolean) {
+  const value = await client(baseUrl, undefined, false, force).get<{ ok: boolean; sessionToken?: string }>(
+    '/session',
+  )
+  if (!value?.ok) throw new ApiError({ kind: 'bad_response' })
+  if (value.sessionToken) writeSessionToken(value.sessionToken)
   sessionReadyForBase = baseUrl
-  return value as { ok: boolean; sessionToken?: string }
+  return value
 }
 
 export async function ensureSession(force = false): Promise<string | null> {
@@ -133,6 +117,7 @@ export async function ensureSession(force = false): Promise<string | null> {
     return readSessionToken()
   }
   if (!force && sessionInFlight) return sessionInFlight
+  if (force) writeSessionToken(null)
   const task = fetchSession(baseUrl, force)
     .then(() => readSessionToken())
     .finally(() => {
@@ -142,122 +127,99 @@ export async function ensureSession(force = false): Promise<string | null> {
   return task
 }
 
-export async function api<T>(path: string, body?: object): Promise<T> {
+export async function api<T>(path: string, body?: object, onUnauthorized?: () => void): Promise<T> {
   const baseUrl = resolveApiBaseUrl()
-  if (path === '/session') {
-    return (await fetchSession(baseUrl, false)) as T
+  if (!onUnauthorized) {
+    if (path === '/session') return (await fetchSession(baseUrl, false)) as T
+    if (sessionReadyForBase !== baseUrl && !readSessionToken()) await ensureSession()
   }
-  if (sessionReadyForBase !== baseUrl && !readSessionToken()) {
-    await ensureSession(false)
-  }
-  const crossOrigin = isCrossOrigin(baseUrl)
-  const execute = () => {
-    const options: RequestInit = {
-      credentials: crossOrigin ? 'include' : 'same-origin',
-      cache: 'no-store',
-    }
-    const headers: Record<string, string> = {}
-    const token = readSessionToken()
-    if (token) headers['X-Replica-Session'] = token
-    if (body) {
-      options.method = 'POST'
-      headers['Content-Type'] = 'application/json'
-      options.body = JSON.stringify(body)
-    }
-    if (Object.keys(headers).length > 0) options.headers = headers
-    return fetchJson(baseUrl + path, options)
-  }
-
-  let { response, value } = await execute()
-  if (response.status === 401) {
-    writeSessionToken(null)
-    sessionReadyForBase = null
-    if (!body) {
-      await ensureSession(true)
-      const retried = await execute()
-      response = retried.response
-      value = retried.value
-    }
-  }
-  if (!response.ok || value === null) {
-    const message = typeof value?.detail === 'string' ? value.detail : 'Сервис протокола не вернул результат.'
-    throw new ApiError(response.status, message, typeof value?.code === 'string' ? value.code : undefined)
-  }
-  return value as T
+  const http = client(baseUrl, onUnauthorized, !onUnauthorized && !body)
+  const value = body ? await http.post<T>(path, body) : await http.get<T>(path)
+  if (value == null) throw new ApiError({ kind: 'bad_response' })
+  return value
 }
 
-// A tab holds only its unacknowledged command so a reload can replay it verbatim.
-const pendingKey = 'replica.protocol.pending.v2'
-const rejectedKey = 'replica.protocol.rejected-input.v1'
+export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
+  const suffix = onUnauthorized ? '.' + encodeURIComponent(userId || 'authenticated') : ''
+  // A tab holds only its unacknowledged command so a reload can replay it verbatim.
+  const pendingKey = 'replica.protocol.pending.v2' + suffix
+  const rejectedKey = 'replica.protocol.rejected-input.v1' + suffix
 
-export function rejectedInput(): Record<string, unknown> | null {
-  try {
-    return JSON.parse(sessionStorage.getItem(rejectedKey) || 'null')
-  } catch {
-    sessionStorage.removeItem(rejectedKey)
+  function rejectedInput(): Record<string, unknown> | null {
+    try {
+      return JSON.parse(sessionStorage.getItem(rejectedKey) || 'null')
+    } catch {
+      sessionStorage.removeItem(rejectedKey)
+      return null
+    }
+  }
+  type Command = { path: string; body: Record<string, unknown>; requestId: string }
+  function pendingCommand(): Command | null {
+    const serialized = sessionStorage.getItem(pendingKey)
+    if (!serialized) return null
+    try {
+      const command = JSON.parse(serialized)
+      if (
+        typeof command?.requestId === 'string' &&
+        typeof command.path === 'string' &&
+        /^\/runs(?:\/[A-Za-z0-9_-]+\/(?:answer|publish))?$/.test(command.path) &&
+        command.body &&
+        typeof command.body === 'object' &&
+        !Array.isArray(command.body)
+      )
+        return command
+    } catch {
+      /* an interrupted or old tab may contain invalid session data */
+    }
+    sessionStorage.removeItem(pendingKey)
     return null
   }
-}
-type Command = { path: string; body: Record<string, unknown>; requestId: string }
-export function pendingCommand(): Command | null {
-  const serialized = sessionStorage.getItem(pendingKey)
-  if (!serialized) return null
-  try {
-    const command = JSON.parse(serialized)
-    if (
-      typeof command?.requestId === 'string' &&
-      typeof command.path === 'string' &&
-      /^\/runs(?:\/[A-Za-z0-9_-]+\/(?:answer|publish))?$/.test(command.path) &&
-      command.body &&
-      typeof command.body === 'object' &&
-      !Array.isArray(command.body)
-    )
-      return command
-  } catch {
-    /* an interrupted or old tab may contain invalid session data */
-  }
-  sessionStorage.removeItem(pendingKey)
-  return null
-}
 
-async function submitCommand<T>(command: Command): Promise<T> {
-  const clear = () => {
-    if (pendingCommand()?.requestId === command.requestId) sessionStorage.removeItem(pendingKey)
-  }
-  try {
-    const result = await api<T>(command.path, { ...command.body, requestId: command.requestId })
-    if (command.path === '/runs') {
-      const run = result as Run
-      localStorage.setItem(activeRunKey, run.runId)
-      sessionStorage.removeItem(rejectedKey)
+  async function submitCommand<T>(command: Command): Promise<T> {
+    const clear = () => {
+      if (pendingCommand()?.requestId === command.requestId) sessionStorage.removeItem(pendingKey)
     }
-    clear()
-    return result
-  } catch (error) {
-    if (error instanceof ApiError) {
-      const finalClientError = error.status >= 400 && error.status < 500 && error.status !== 425
-      // The service releases its creation receipt on a provider failure, so manual start stays available.
-      const providerRejected =
-        command.path === '/runs' && error.status === 503 && error.code === 'provider_failed'
-      if (providerRejected) sessionStorage.setItem(rejectedKey, JSON.stringify(command.body))
-      if (finalClientError || providerRejected) clear()
+    try {
+      const result = await api<T>(
+        command.path,
+        { ...command.body, requestId: command.requestId },
+        onUnauthorized,
+      )
+      if (command.path === '/runs') {
+        const run = result as Run
+        localStorage.setItem(activeRunKey, run.runId)
+        sessionStorage.removeItem(rejectedKey)
+      }
+      clear()
+      return result
+    } catch (error) {
+      if (error instanceof ApiError) {
+        const finalClientError = error.status >= 400 && error.status < 500 && error.status !== 425
+        // The service releases its creation receipt on a provider failure, so manual start stays available.
+        const providerRejected =
+          command.path === '/runs' && (error.status === 429 || error.code?.startsWith('provider_'))
+        if (providerRejected) sessionStorage.setItem(rejectedKey, JSON.stringify(command.body))
+        if (finalClientError || providerRejected) clear()
+      }
+      throw error
     }
-    throw error
   }
-}
 
-export function replay(command: Command): Promise<Run | { run: Run }> {
-  return submitCommand(command)
-}
-
-export function mutate<T>(path: string, body: Record<string, unknown>): Promise<T> {
-  const previous = pendingCommand()
-  if (previous && (previous.path !== path || JSON.stringify(previous.body) !== JSON.stringify(body))) {
-    throw new Error(
-      'В этой вкладке остался запрос без подтверждения. Обновите страницу для восстановления результата.',
-    )
+  function replay(command: Command): Promise<Run | { run: Run }> {
+    return submitCommand(command)
   }
-  const command = previous ?? { path, body, requestId: crypto.randomUUID() }
-  sessionStorage.setItem(pendingKey, JSON.stringify(command))
-  return submitCommand<T>(command)
+
+  function mutate<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    const previous = pendingCommand()
+    if (previous && (previous.path !== path || JSON.stringify(previous.body) !== JSON.stringify(body))) {
+      throw new Error(
+        'В этой вкладке остался запрос без подтверждения. Обновите страницу для восстановления результата.',
+      )
+    }
+    const command = previous ?? { path, body, requestId: crypto.randomUUID() }
+    sessionStorage.setItem(pendingKey, JSON.stringify(command))
+    return submitCommand<T>(command)
+  }
+
+  return { pendingCommand, rejectedInput, replay, mutate }
 }

@@ -1,3 +1,4 @@
+import { motion, transition } from '@replica/ui'
 import { keyframes } from '@emotion/react'
 import styled from '@emotion/styled'
 import { resolveTheme } from './theme'
@@ -203,7 +204,7 @@ export const StartGrid = styled.div`
   grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr);
   gap: 24px;
   align-items: start;
-  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   @media (max-width: 960px) {
     grid-template-columns: 1fr;
@@ -242,7 +243,7 @@ export const ProtocolLayout = styled.div`
   grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
   gap: 24px;
   align-items: start;
-  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   @media (max-width: 920px) {
     grid-template-columns: 1fr;
@@ -257,8 +258,8 @@ export const ActionCard = styled.article`
   padding: 20px 22px;
   margin-bottom: 14px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
-  transition: border-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s ease;
-  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: ${transition(['border-color', 'box-shadow', 'transform'])};
+  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   &:hover {
     border-color: #b7cabd;
@@ -306,8 +307,8 @@ export const SidebarNoteCard = styled.div`
   padding: 16px 18px;
   margin-bottom: 14px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
-  transition: border-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s ease;
-  animation: ${protocolFadeUp} 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: ${transition(['border-color', 'box-shadow', 'transform'])};
+  animation: ${protocolFadeUp} ${motion.base} ${motion.easing} backwards;
 
   > p {
     margin: 0;
