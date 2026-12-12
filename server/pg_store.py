@@ -6,6 +6,7 @@ import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 
 from . import imported_meetings as imports
+from .auth import setup_schema
 from .store import Store
 
 
@@ -47,6 +48,7 @@ class PostgresStore(Store):
                     );
                 """)
                 db.execute(imports.SCHEMA)
+                setup_schema(self, db)
             PostgresSaver(db).setup()
 
     def connect(self):

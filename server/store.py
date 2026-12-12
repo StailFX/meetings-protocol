@@ -13,10 +13,12 @@ from .workflow import TransactionSaver, drive_review, review_state, setup_checkp
 
 
 class FlowError(Exception):
-    def __init__(self, status, message, code=None):
+    def __init__(self, status, message, code=None, headers=None, fields=None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.headers = headers
+        self.fields = fields
 
 
 def uid():
@@ -52,6 +54,11 @@ class Store:
             """)
             db.execute(imports.SCHEMA)
             setup_checkpoints(db)
+            from .auth import setup_schema
+
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                setup_schema(self, db)
 
     def connect(self):
         return sqlite3.connect(
@@ -139,7 +146,7 @@ class Store:
         with closing(self.connect()) as db:
             return self.read_run(db, owner, run_id)
 
-    def change(self, owner, run_id, body, publish=False):
+    def change(self, owner, run_id, body, publish=False, members=None):
         with self.transaction(owner) as db:
             run = self.read_run(db, owner, run_id)
             operation = ("publish:" if publish else "answer:") + run_id
@@ -160,7 +167,7 @@ class Store:
                     # this node runs. A saver pipeline needs exclusive access
                     # to our shared transaction for its entire batch.
                     with saver.lock:
-                        self.publish(db, owner, run, payload["proposalIds"])
+                        self.publish(db, owner, run, payload["proposalIds"], members)
                 else:
                     self.edit(run, payload)
                 run["revision"] += 1
@@ -190,12 +197,16 @@ class Store:
             raise FlowError(409, "Поручение уже опубликовано.")
         if body["assignee"] is not None and body["assignee"] not in run["participants"]:
             raise FlowError(422, "Выберите исполнителя из участников встречи.")
+        if body.get("assigneeUserId") and body["assignee"] is not None:
+            action["assigneeUserId"] = body["assigneeUserId"]
+        elif body["assignee"] != action["assignee"] or body["assignee"] is None:
+            action.pop("assigneeUserId", None)
         for field in ("title", "assignee", "dueDate"):
             if body[field] != action[field]:
                 action["origins"][field] = "manual"
                 action[field] = body[field]
 
-    def publish(self, db, owner, run, ids):
+    def publish(self, db, owner, run, ids, members=None):
         actions = {a["id"]: a for a in run["actions"]}
         if any(i not in actions for i in ids):
             raise FlowError(422, "Неизвестное поручение.")
@@ -233,6 +244,9 @@ class Store:
                 "revision": 1,
                 "source": {"meetingId": run["meetingId"], "segmentId": a["segmentId"]},
             }
+            assignee_user = _assignee_user(a, members)
+            if assignee_user:
+                task["assigneeUserId"] = assignee_user
             self.execute(
                 db,
                 "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
@@ -381,7 +395,7 @@ class Store:
                 raise FlowError(404, "Поручение не найдено.")
             return _normalize_task(json.loads(row[0]))
 
-    def update_task(self, owner, task_id, body):
+    def update_task(self, owner, task_id, body, member=None, members=None):
         with self.transaction(owner) as db:
             operation = "task:" + task_id
             fingerprint, previous = self.receipt(db, owner, body, operation)
@@ -398,15 +412,26 @@ class Store:
                     409,
                     "Поручение уже изменилось. Проверьте его состояние и повторите действие.",
                 )
-            actor = body.get("actor")
-            if not actor or task.get("assignee") != actor:
-                raise FlowError(
-                    403, "Только назначенный исполнитель может изменить поручение."
-                )
             patch = body["patch"]
             next_state = patch.get("assignmentState")
             next_status = patch.get("status")
-            if next_state is not None:
+            next_user = patch.get("assigneeUserId")
+            if member is None:
+                actor = body.get("actor")
+                if not actor or task.get("assignee") != actor or next_user is not None:
+                    raise FlowError(
+                        403, "Только назначенный исполнитель может изменить поручение."
+                    )
+            else:
+                _authorize_task(task, patch, member)
+            if next_user is not None:
+                target = next((m for m in members or [] if m["id"] == next_user), None)
+                if target is None:
+                    raise FlowError(422, "Выберите исполнителя из участников команды.")
+                task["assignee"] = target["name"]
+                task["assigneeUserId"] = target["id"]
+                task["assignmentState"] = "pending"
+            elif next_state is not None:
                 if task.get("assignmentState") != "pending":
                     raise FlowError(409, "Поручение больше не ожидает ответа.")
                 task["assignmentState"] = next_state
@@ -997,6 +1022,31 @@ class Store:
                 (demo_agenda["id"], owner, encode(demo_agenda)),
             )
         return {"ok": True}
+
+
+def _assignee_user(action, members):
+    """Bind a published task to a team member: explicit pick or a unique name."""
+    if members is None:
+        return None
+    ids = {m["id"] for m in members}
+    if action.get("assigneeUserId") in ids:
+        return action["assigneeUserId"]
+    same = [m["id"] for m in members if m["name"].strip().casefold() == (action.get("assignee") or "").strip().casefold()]
+    return same[0] if len(same) == 1 else None
+
+
+def _authorize_task(task, patch, member):
+    is_self = bool(member.user_id) and task.get("assigneeUserId") == member.user_id
+    manager = member.role in ("owner", "lead")
+    if patch.get("assignmentState") is not None and not is_self:
+        raise FlowError(
+            403, "Принять или отклонить поручение может только назначенный исполнитель.",
+            code="forbidden",
+        )
+    if patch.get("assigneeUserId") is not None and not manager:
+        raise FlowError(403, "Переназначать поручения может владелец или ведущий.", code="forbidden")
+    if patch.get("status") is not None and not (is_self or manager):
+        raise FlowError(403, "Менять статус можно только у своего поручения.", code="forbidden")
 
 
 def _normalize_task(task):
