@@ -1,0 +1,598 @@
+"""Accounts, teams, roles and the legacy anonymous mode (v1.3.0, W2)."""
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from server import auth
+from server.app import create_app
+from server.store import Store
+
+TEAM_ENV = {"REPLICA_AUTH": "1", "REPLICA_LEGACY_SESSION": "", "REPLICA_CORS_ORIGINS": "", "REPLICA_CLAIM_TEAM": ""}
+PASSWORD = "correct horse battery"
+TEST_DSN = os.environ.get("REPLICA_TEST_POSTGRES_DSN")
+
+
+class AuthCase(unittest.TestCase):
+    """SQLite by default; the PostgreSQL subclass swaps make_store/make_app."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "auth.sqlite3"
+
+    def make_app(self, **env):
+        with patch.dict(os.environ, {**TEAM_ENV, **env}):
+            return create_app(self.path)
+
+    def make_store(self):
+        return Store(self.path)
+
+    def client(self, app, **options):
+        return TestClient(app, base_url="http://localhost", **options)
+
+    def sql(self, app, statement, params=()):
+        store = app.state.auth.store
+        with closing(store.connect()) as db:
+            cursor = store.execute(db, statement, params)
+            rows = cursor.fetchall() if cursor.description else None
+            if hasattr(db, "commit"):
+                db.commit()
+            return rows
+
+    def register(self, app, email="owner@example.com", name="Ольга", team="Лес"):
+        client = self.client(app)
+        response = client.post(
+            "/api/auth/register",
+            json={"email": email, "password": PASSWORD, "name": name, "teamName": team},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return client, response.json()
+
+    def invite(self, app, owner, role, email=None, name=None):
+        made = owner.post("/api/team/invites", json={"role": role, "email": email})
+        self.assertEqual(made.status_code, 200, made.text)
+        token = made.json()["token"]
+        client = self.client(app)
+        accepted = client.post(
+            f"/api/invites/{token}/accept",
+            json={"email": email or f"{role}@example.com", "password": PASSWORD,
+                  "name": name or role.title()},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        return client, accepted.json()
+
+    # ---- registration, login, sessions --------------------------------
+    def test_register_login_me_and_cookie(self):
+        app = self.make_app()
+        client, body = self.register(app, email="Owner@Example.com ")
+        self.assertEqual(body["role"], "owner")
+        self.assertEqual(body["user"]["email"], "owner@example.com")
+        self.assertEqual(body["permissions"], auth.PERMISSIONS["owner"])
+        self.assertRegex(body["sessionToken"], r"^[0-9a-f]{64}$")
+        cookie = client.cookies.get(auth.AUTH_COOKIE)
+        self.assertEqual(cookie, body["sessionToken"])
+        me = client.get("/api/auth/me").json()
+        self.assertEqual((me["team"]["name"], me["role"]), ("Лес", "owner"))
+
+        # Header-only clients (BroJS without third-party cookies).
+        bare = self.client(app)
+        header = {"X-Replica-Session": body["sessionToken"]}
+        self.assertEqual(bare.get("/api/auth/me", headers=header).status_code, 200)
+
+        # Only digests are stored.
+        stored = self.sql(app, "SELECT token_hash FROM auth_sessions")
+        self.assertNotIn(body["sessionToken"], json.dumps(stored))
+        hashes = self.sql(app, "SELECT password_hash FROM users")
+        self.assertTrue(hashes[0][0].startswith("scrypt$16384$8$1$"))
+        self.assertNotIn(PASSWORD, hashes[0][0])
+
+        login = self.client(app).post(
+            "/api/auth/login", json={"email": "OWNER@example.com", "password": PASSWORD}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["team"]["id"], body["team"]["id"])
+
+        out = client.post("/api/auth/logout", json={})
+        self.assertEqual(out.status_code, 200)
+        self.assertEqual(bare.get("/api/auth/me", headers=header).status_code, 401)
+
+    def test_cookie_attributes_follow_cors(self):
+        app = self.make_app()
+        response = self.client(app).post(
+            "/api/auth/register",
+            json={"email": "a@example.com", "password": PASSWORD, "name": "А", "teamName": "Т"},
+        )
+        cookie = response.headers["set-cookie"].lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=strict", cookie)
+        cors = self.make_app(REPLICA_CORS_ORIGINS="https://ift-1.brojs.ru")
+        response = TestClient(cors, base_url="https://localhost").post(
+            "/api/auth/register",
+            json={"email": "b@example.com", "password": PASSWORD, "name": "Б", "teamName": "Т"},
+            headers={"Origin": "https://ift-1.brojs.ru"},
+        )
+        cookie = response.headers["set-cookie"].lower()
+        self.assertIn("samesite=none", cookie)
+        self.assertIn("secure", cookie)
+        self.assertIn("httponly", cookie)
+
+    def test_register_validation_and_duplicates(self):
+        app = self.make_app()
+        self.register(app)
+        client = self.client(app)
+        duplicate = client.post(
+            "/api/auth/register",
+            json={"email": "OWNER@example.com", "password": PASSWORD, "name": "X", "teamName": "Y"},
+        )
+        self.assertEqual((duplicate.status_code, duplicate.json()["code"]), (409, "email_taken"))
+        weak = client.post(
+            "/api/auth/register",
+            json={"email": "new@example.com", "password": "short", "name": "X", "teamName": "Y"},
+        )
+        self.assertEqual((weak.status_code, weak.json()["code"]), (422, "weak_password"))
+        self.assertIn("password", weak.json()["fields"])
+        bad = client.post(
+            "/api/auth/register",
+            json={"email": "nope", "password": PASSWORD, "name": "X", "teamName": "Y"},
+        )
+        self.assertEqual(bad.status_code, 422)
+        self.assertIn("email", bad.json()["fields"])
+
+    def test_unauthenticated_and_expired_sessions(self):
+        app = self.make_app()
+        anonymous = self.client(app)
+        for path in ("/api/auth/me", "/api/tasks", "/api/runs", "/api/team/members"):
+            response = anonymous.get(path)
+            self.assertEqual(response.status_code, 401, path)
+            self.assertEqual(response.json()["code"], "unauthenticated")
+        session = anonymous.get("/api/session").json()
+        self.assertEqual(session, {"ok": True, "mode": "team", "authenticated": False})
+        self.assertNotIn(auth.LEGACY_COOKIE, anonymous.cookies)
+        legacy_token = "a" * 64
+        self.assertEqual(
+            anonymous.get("/api/tasks", headers={"X-Replica-Session": legacy_token}).status_code, 401
+        )
+        client, _ = self.register(app)
+        self.sql(app, "UPDATE auth_sessions SET expires_at=?", (time.time() - 1,))
+        self.assertEqual(client.get("/api/auth/me").status_code, 401)
+
+    def test_same_error_for_unknown_email_and_wrong_password(self):
+        app = self.make_app()
+        self.register(app)
+        client = self.client(app)
+        wrong = client.post("/api/auth/login", json={"email": "owner@example.com", "password": "x" * 12})
+        unknown = client.post("/api/auth/login", json={"email": "ghost@example.com", "password": "x" * 12})
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(wrong.json(), unknown.json())
+        self.assertEqual(wrong.json()["code"], "bad_credentials")
+
+    def test_login_rate_limit_per_email_and_ip(self):
+        app = self.make_app()
+        self.register(app)
+        client = self.client(app)
+        for _ in range(auth.LOGIN_LIMIT):
+            response = client.post(
+                "/api/auth/login", json={"email": "owner@example.com", "password": "wrong-password"}
+            )
+            self.assertEqual(response.status_code, 401)
+        blocked = client.post("/api/auth/login", json={"email": "owner@example.com", "password": PASSWORD})
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.json()["code"], "rate_limited")
+        self.assertEqual(blocked.headers["retry-after"], str(auth.LOGIN_WINDOW))
+        self.assertEqual(blocked.json()["retryAfter"], auth.LOGIN_WINDOW)
+        # Another account from the same IP is unaffected.
+        self.register(app, email="other@example.com")
+        other = client.post("/api/auth/login", json={"email": "other@example.com", "password": PASSWORD})
+        self.assertEqual(other.status_code, 200)
+        # The window slides: old failures stop counting.
+        self.sql(app, "UPDATE login_failures SET at=?", (time.time() - auth.LOGIN_WINDOW - 1,))
+        ok = client.post("/api/auth/login", json={"email": "owner@example.com", "password": PASSWORD})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        # Success clears the counter.
+        self.assertEqual(self.sql(app, "SELECT COUNT(*) FROM login_failures")[0][0], 0)
+
+    # ---- invites -----------------------------------------------------
+    def test_invite_lifecycle(self):
+        app = self.make_app()
+        owner, me = self.register(app)
+        made = owner.post("/api/team/invites", json={"role": "member"}).json()
+        self.assertEqual(made["inviteUrl"], f"/invite/{made['token']}")
+        self.assertNotIn(
+            made["token"], json.dumps(self.sql(app, "SELECT token_hash FROM invites"))
+        )
+        guest = self.client(app)
+        body = {"email": "m@example.com", "password": PASSWORD, "name": "Мария"}
+        first = guest.post(f"/api/invites/{made['token']}/accept", json=body)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual((first.json()["role"], first.json()["team"]["id"]), ("member", me["team"]["id"]))
+        again = self.client(app).post(
+            f"/api/invites/{made['token']}/accept",
+            json={"email": "z@example.com", "password": PASSWORD, "name": "Зоя"},
+        )
+        self.assertEqual((again.status_code, again.json()["code"]), (409, "invite_used"))
+
+        bogus = self.client(app).post(f"/api/invites/{'0' * 64}/accept", json=body)
+        self.assertEqual((bogus.status_code, bogus.json()["code"]), (404, "invite_invalid"))
+        malformed = self.client(app).post("/api/invites/not-a-token/accept", json=body)
+        self.assertEqual(malformed.status_code, 404)
+
+        expired = owner.post("/api/team/invites", json={"role": "viewer"}).json()
+        self.sql(
+            app, "UPDATE invites SET expires_at=? WHERE token_hash=?",
+            (time.time() - 1, auth.digest(expired["token"])),
+        )
+        late = self.client(app).post(
+            f"/api/invites/{expired['token']}/accept",
+            json={"email": "late@example.com", "password": PASSWORD, "name": "Поздний"},
+        )
+        self.assertEqual((late.status_code, late.json()["code"]), (410, "invite_expired"))
+
+        pinned = owner.post("/api/team/invites", json={"role": "lead", "email": "Lead@Example.com"}).json()
+        mismatch = self.client(app).post(
+            f"/api/invites/{pinned['token']}/accept",
+            json={"email": "else@example.com", "password": PASSWORD, "name": "Другой"},
+        )
+        self.assertEqual((mismatch.status_code, mismatch.json()["code"]), (403, "invite_email_mismatch"))
+
+        # An existing account joins another team by password; a wrong password is 401.
+        _, other = self.register(app, email="boss@example.com", team="Другая")
+        cross = self.client(app).post(
+            "/api/team/invites", json={"role": "viewer"},
+            headers={"X-Replica-Session": other["sessionToken"]},
+        ).json()
+        wrong = self.client(app).post(
+            f"/api/invites/{cross['token']}/accept",
+            json={"email": "m@example.com", "password": "not-the-password"},
+        )
+        self.assertEqual(wrong.status_code, 401)
+        joined = self.client(app).post(
+            f"/api/invites/{cross['token']}/accept",
+            json={"email": "m@example.com", "password": PASSWORD},
+        )
+        self.assertEqual(joined.status_code, 200, joined.text)
+        self.assertEqual((joined.json()["role"], joined.json()["user"]["name"]), ("viewer", "Мария"))
+        # Picking the team at login.
+        login = self.client(app).post(
+            "/api/auth/login",
+            json={"email": "m@example.com", "password": PASSWORD, "teamId": other["team"]["id"]},
+        )
+        self.assertEqual(login.json()["role"], "viewer")
+        foreign = self.client(app).post(
+            "/api/auth/login",
+            json={"email": "m@example.com", "password": PASSWORD, "teamId": "team:nope"},
+        )
+        self.assertEqual(foreign.status_code, 403)
+
+    def test_last_owner_and_member_removal(self):
+        app = self.make_app()
+        owner, me = self.register(app)
+        self_id = me["user"]["id"]
+        demote = owner.patch(f"/api/team/members/{self_id}", json={"role": "lead"})
+        self.assertEqual((demote.status_code, demote.json()["code"]), (409, "last_owner"))
+        delete = owner.delete(f"/api/team/members/{self_id}")
+        self.assertEqual((delete.status_code, delete.json()["code"]), (409, "last_owner"))
+        lead, lead_me = self.invite(app, owner, "lead")
+        promoted = owner.patch(f"/api/team/members/{lead_me['user']['id']}", json={"role": "owner"})
+        self.assertEqual(promoted.status_code, 200, promoted.text)
+        self.assertEqual(owner.patch(f"/api/team/members/{self_id}", json={"role": "viewer"}).status_code, 200)
+        self.assertEqual(owner.get("/api/auth/me").json()["role"], "viewer")
+        member, member_me = self.invite(app, lead, "member")
+        self.assertEqual(lead.delete(f"/api/team/members/{member_me['user']['id']}").status_code, 200)
+        self.assertEqual(member.get("/api/tasks").status_code, 401)
+        missing = lead.patch("/api/team/members/nobody", json={"role": "member"})
+        self.assertEqual(missing.status_code, 404)
+        invalid = lead.patch(f"/api/team/members/{self_id}", json={"role": "admin"})
+        self.assertEqual(invalid.status_code, 422)
+
+    # ---- permission matrix -------------------------------------------
+    def team(self):
+        app = self.make_app()
+        owner, owner_me = self.register(app, name="Ольга")
+        lead, lead_me = self.invite(app, owner, "lead", name="Лев")
+        member, member_me = self.invite(app, owner, "member", name="Мария")
+        viewer, viewer_me = self.invite(app, owner, "viewer", name="Вера")
+        clients = {"owner": owner, "lead": lead, "member": member, "viewer": viewer}
+        ids = {r: m["user"]["id"] for r, m in
+               (("owner", owner_me), ("lead", lead_me), ("member", member_me), ("viewer", viewer_me))}
+        return app, clients, ids
+
+    def published_task(self, lead, assignee="Мария", request="t", assignee_user=None):
+        run = lead.post("/api/runs", json={
+            "requestId": request + "-start", "transcript": "Подготовить смету.",
+            "participants": ["Мария", "Лев", "Ольга", "Гость"], "timeZone": "Europe/Moscow",
+            "meetingDate": "2026-12-11", "mode": "manual",
+        })
+        self.assertEqual(run.status_code, 200, run.text)
+        run = run.json()
+        answer = {
+            "requestId": request + "-answer", "expectedRevision": 1,
+            "actionId": run["actions"][0]["id"], "title": "Подготовить смету",
+            "assignee": assignee, "dueDate": "2026-12-15",
+        }
+        if assignee_user:
+            answer["assigneeUserId"] = assignee_user
+        answered = lead.post(f"/api/runs/{run['runId']}/answer", json=answer)
+        self.assertEqual(answered.status_code, 200, answered.text)
+        published = lead.post(f"/api/runs/{run['runId']}/publish", json={
+            "requestId": request + "-publish", "expectedRevision": 2,
+            "proposalIds": [run["actions"][0]["id"]],
+        })
+        self.assertEqual(published.status_code, 200, published.text)
+        task_id = published.json()["taskIds"][0]
+        return lead.get(f"/api/tasks/{task_id}").json()
+
+    def test_role_matrix_for_protocol_routes(self):
+        app, clients, _ = self.team()
+        reads = ["/api/tasks", "/api/runs", "/api/meetings", "/api/questions", "/api/agendas",
+                 "/api/auth/me", "/api/team/members"]
+        run_body = {
+            "transcript": "Обновить макет.", "participants": ["Лев"], "timeZone": "Europe/Moscow",
+            "meetingDate": "2026-12-11", "mode": "manual",
+        }
+        agenda = {"expectedRevision": 0, "title": "Планёрка", "date": "2026-12-12",
+                  "budgetMinutes": "30", "items": []}
+        from server.test_imports import import_body
+
+        meeting = import_body()
+        expected_write = {"owner": 200, "lead": 200, "member": 403, "viewer": 403}
+        for role, client in clients.items():
+            for path in reads:
+                with self.subTest(role=role, path=path):
+                    self.assertEqual(client.get(path).status_code, 200)
+            with self.subTest(role=role, action="start run"):
+                response = client.post("/api/runs", json=dict(run_body, requestId="run-" + role))
+                self.assertEqual(response.status_code, expected_write[role], response.text)
+            with self.subTest(role=role, action="agenda"):
+                response = client.post("/api/agendas", json=dict(agenda, requestId="a-" + role, id="ag-" + role))
+                self.assertEqual(response.status_code, expected_write[role], response.text)
+            with self.subTest(role=role, action="seed"):
+                self.assertEqual(client.post("/api/demo/seed", json={}).status_code, expected_write[role])
+            with self.subTest(role=role, action="import"):
+                response = client.post("/api/meetings", json=dict(meeting, requestId="m-" + role))
+                self.assertEqual(response.status_code, expected_write[role], response.text)
+            with self.subTest(role=role, action="invite"):
+                response = client.post("/api/team/invites", json={"role": "viewer"})
+                self.assertEqual(response.status_code, 200 if role == "owner" else 403)
+            with self.subTest(role=role, action="members"):
+                emails = ["email" in m for m in client.get("/api/team/members").json()["members"]]
+                self.assertTrue(all(emails) if role == "owner" else not any(emails))
+        # Answer/publish on a lead's run are writer-only as well.
+        run = clients["lead"].post("/api/runs", json=dict(run_body, requestId="shared")).json()
+        for role in ("member", "viewer"):
+            answer = clients[role].post(f"/api/runs/{run['runId']}/answer", json={
+                "requestId": "x-" + role, "expectedRevision": 1, "actionId": run["actions"][0]["id"],
+                "title": "T", "assignee": "Лев", "dueDate": "2026-12-15"})
+            self.assertEqual(answer.status_code, 403)
+            publish = clients[role].post(f"/api/runs/{run['runId']}/publish", json={
+                "requestId": "p-" + role, "expectedRevision": 1, "proposalIds": [run["actions"][0]["id"]]})
+            self.assertEqual(publish.status_code, 403)
+        for role in ("owner", "lead", "member", "viewer"):
+            target = "someone"
+            self.assertEqual(
+                clients[role].delete(f"/api/team/members/{target}").status_code,
+                404 if role == "owner" else 403,
+            )
+
+    def test_task_ownership_rules(self):
+        app, clients, ids = self.team()
+        task = self.published_task(clients["lead"])
+        self.assertEqual(task["assigneeUserId"], ids["member"])
+        url = f"/api/tasks/{task['id']}"
+
+        def update(role, patch_body, revision, request):
+            return clients[role].post(url, json={
+                "requestId": request, "expectedRevision": revision, "patch": patch_body})
+
+        accept = {"assignmentState": "accepted"}
+        for role in ("owner", "lead"):
+            denied = update(role, accept, 1, "acc-" + role)
+            self.assertEqual((denied.status_code, denied.json()["code"]), (403, "forbidden"))
+        self.assertEqual(update("viewer", accept, 1, "acc-viewer").status_code, 403)
+        # The actor field cannot impersonate the assignee in team mode.
+        spoof = clients["lead"].post(url, json={
+            "requestId": "spoof", "expectedRevision": 1, "actor": "Мария", "patch": accept})
+        self.assertEqual(spoof.status_code, 403)
+        accepted = update("member", accept, 1, "acc-member")
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        moved = update("member", {"status": "in_progress"}, 2, "st-member")
+        self.assertEqual(moved.status_code, 200, moved.text)
+        by_lead = update("lead", {"status": "done"}, 3, "st-lead")
+        self.assertEqual(by_lead.status_code, 200, by_lead.text)
+
+        # Someone else's task: a member cannot touch it; only managers reassign.
+        other = self.published_task(clients["owner"], assignee="Лев", request="o")
+        self.assertEqual(other["assigneeUserId"], ids["lead"])
+        other_url = f"/api/tasks/{other['id']}"
+        denied = clients["member"].post(other_url, json={
+            "requestId": "m-other", "expectedRevision": 1, "patch": {"status": "in_progress"}})
+        self.assertEqual(denied.status_code, 403)
+        steal = clients["member"].post(other_url, json={
+            "requestId": "m-steal", "expectedRevision": 1, "patch": {"assigneeUserId": ids["member"]}})
+        self.assertEqual(steal.status_code, 403)
+        reassigned = clients["owner"].post(other_url, json={
+            "requestId": "o-reassign", "expectedRevision": 1, "patch": {"assigneeUserId": ids["member"]}})
+        self.assertEqual(reassigned.status_code, 200, reassigned.text)
+        self.assertEqual(
+            (reassigned.json()["assignee"], reassigned.json()["assignmentState"]), ("Мария", "pending")
+        )
+        unknown = clients["owner"].post(other_url, json={
+            "requestId": "o-unknown", "expectedRevision": 2, "patch": {"assigneeUserId": "ghost"}})
+        self.assertEqual(unknown.status_code, 422)
+        self.assertEqual(clients["member"].post(other_url, json={
+            "requestId": "m-acc", "expectedRevision": 2, "patch": accept}).status_code, 200)
+
+        # Explicit assigneeUserId wins over name matching and must be a team member.
+        explicit = self.published_task(
+            clients["lead"], assignee="Ольга", request="e", assignee_user=ids["owner"]
+        )
+        self.assertEqual(explicit["assigneeUserId"], ids["owner"])
+        # A name with no matching account stays unbound: only managers can act on it.
+        unbound = self.published_task(clients["lead"], assignee="Гость", request="u")
+        self.assertNotIn("assigneeUserId", unbound)
+        orphan = clients["member"].post(f"/api/tasks/{unbound['id']}", json={
+            "requestId": "m-orphan", "expectedRevision": 1, "patch": {"assignmentState": "accepted"}})
+        self.assertEqual(orphan.status_code, 403)
+
+        # Questions: contributors answer, viewers cannot.
+        clients["owner"].post("/api/demo/seed", json={})
+        questions = clients["owner"].get("/api/questions").json()["questions"]
+        question_id = questions[0]["id"]
+        revision = questions[0]["revision"]
+        viewer = clients["viewer"].post(f"/api/questions/{question_id}", json={
+            "requestId": "qv", "expectedRevision": revision, "status": "closed"})
+        self.assertEqual(viewer.status_code, 403)
+        member = clients["member"].post(f"/api/questions/{question_id}", json={
+            "requestId": "qm", "expectedRevision": revision, "status": "closed"})
+        self.assertEqual(member.status_code, 200, member.text)
+
+    def test_unknown_assignee_user_rejected_at_answer(self):
+        app, clients, _ = self.team()
+        run = clients["lead"].post("/api/runs", json={
+            "requestId": "r", "transcript": "Смета.", "participants": ["Мария"],
+            "timeZone": "Europe/Moscow", "meetingDate": "2026-12-11", "mode": "manual"}).json()
+        response = clients["lead"].post(f"/api/runs/{run['runId']}/answer", json={
+            "requestId": "a", "expectedRevision": 1, "actionId": run["actions"][0]["id"],
+            "title": "Смета", "assignee": "Мария", "dueDate": "2026-12-15",
+            "assigneeUserId": "ghost"})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("assigneeUserId", response.json()["fields"])
+
+    def test_teams_are_isolated(self):
+        app = self.make_app()
+        first, _ = self.register(app)
+        second, _ = self.register(app, email="rival@example.com", team="Чужие")
+        task = self.published_task(first, assignee="Лев")
+        self.assertEqual(second.get("/api/tasks").json()["tasks"], [])
+        self.assertEqual(second.get(f"/api/tasks/{task['id']}").status_code, 404)
+
+    def test_origin_checked_for_unsafe_methods(self):
+        app = self.make_app(REPLICA_CORS_ORIGINS="https://ift-1.brojs.ru")
+        client = TestClient(app, base_url="https://localhost")
+        response = client.post(
+            "/api/auth/register",
+            json={"email": "o@example.com", "password": PASSWORD, "name": "О", "teamName": "Т"},
+        )
+        token = response.json()["sessionToken"]
+        user_id = response.json()["user"]["id"]
+        headers = {"Origin": "https://evil.example", "X-Replica-Session": token}
+        for method, path, body in (
+            ("POST", "/api/team/invites", {"role": "viewer"}),
+            ("PATCH", f"/api/team/members/{user_id}", {"role": "lead"}),
+            ("DELETE", f"/api/team/members/{user_id}", None),
+            ("POST", "/api/auth/logout", {}),
+        ):
+            with self.subTest(method=method, path=path):
+                result = client.request(method, path, json=body, headers=headers)
+                self.assertEqual((result.status_code, result.json()["code"]), (403, "bad_origin"))
+        allowed = client.post(
+            "/api/team/invites", json={"role": "viewer"},
+            headers={"Origin": "https://ift-1.brojs.ru", "X-Replica-Session": token},
+        )
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.headers["access-control-allow-origin"], "https://ift-1.brojs.ru")
+        preflight = client.options(
+            f"/api/team/members/{user_id}", headers={"Origin": "https://ift-1.brojs.ru"}
+        )
+        self.assertIn("PATCH", preflight.headers["access-control-allow-methods"])
+        plain = client.patch(
+            f"/api/team/members/{user_id}", content="role=lead",
+            headers={"X-Replica-Session": token, "Content-Type": "text/plain"},
+        )
+        self.assertEqual(plain.status_code, 415)
+
+    # ---- migration and legacy mode -----------------------------------
+    def seed_legacy_rows(self):
+        store = self.make_store()
+        anonymous = "b" * 64
+        with closing(store.connect()) as db:
+            for owner, task in (("team:default", "t-shared"), (anonymous, "t-anon")):
+                data = json.dumps({"id": task, "title": task, "assignee": "Анна",
+                                   "assignmentState": "pending", "status": "todo"})
+                store.execute(db, "INSERT INTO tasks(id,owner,data) VALUES(?,?,?)", (task, owner, data))
+            if hasattr(db, "commit"):
+                db.commit()
+        return anonymous
+
+    def test_legacy_owners_become_teams_without_rewriting_rows(self):
+        anonymous = self.seed_legacy_rows()
+        self.make_store()  # restart: idempotent backfill
+        app = self.make_app(REPLICA_CLAIM_TEAM="team:default")
+        teams = dict(self.sql(app, "SELECT id,name FROM teams"))
+        self.assertEqual(teams["team:default"], "Общая команда")
+        self.assertIn(anonymous, teams)
+        owners = sorted(r[0] for r in self.sql(app, "SELECT owner FROM tasks"))
+        self.assertEqual(owners, sorted(["team:default", anonymous]))
+
+        owner, me = self.register(app, team="Лес")
+        self.assertEqual(me["team"]["id"], "team:default")
+        tasks = owner.get("/api/tasks").json()["tasks"]
+        self.assertEqual([t["id"] for t in tasks], ["t-shared"])
+        # The claim works once; the next owner gets a fresh team.
+        _, second = self.register(app, email="next@example.com")
+        self.assertNotEqual(second["team"]["id"], "team:default")
+        self.assertTrue(second["team"]["id"].startswith("team:"))
+
+    def test_auth_is_off_without_flag(self):
+        app = self.make_app(REPLICA_AUTH="")
+        client = self.client(app)
+        self.assertRegex(client.get("/api/session").json()["sessionToken"], r"^[0-9a-f]{64}$")
+        self.assertEqual(client.get("/api/auth/me").json()["mode"], "legacy")
+        self.assertEqual(client.get("/api/tasks").status_code, 200)
+
+    def test_legacy_session_mode_keeps_anonymous_flow(self):
+        # REPLICA_LEGACY_SESSION=1 wins over REPLICA_AUTH=1 (instant rollback).
+        app = self.make_app(REPLICA_LEGACY_SESSION="1")
+        client = self.client(app)
+        session = client.get("/api/session").json()
+        self.assertRegex(session["sessionToken"], r"^[0-9a-f]{64}$")
+        me = client.get("/api/auth/me").json()
+        self.assertEqual((me["mode"], me["role"], me["user"]), ("legacy", "owner", None))
+        disabled = client.post("/api/auth/login", json={"email": "a@example.com", "password": PASSWORD})
+        self.assertEqual((disabled.status_code, disabled.json()["code"]), (404, "auth_disabled"))
+        run = client.post("/api/runs", json={
+            "requestId": "s", "transcript": "Смета.", "participants": ["Анна"],
+            "timeZone": "Europe/Moscow", "meetingDate": "2026-12-11", "mode": "manual"})
+        self.assertEqual(run.status_code, 200, run.text)
+        self.assertEqual(self.client(app).get("/api/tasks").status_code, 401)
+
+
+@unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")
+class PostgresAuthCase(AuthCase):
+    def setUp(self):
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+        name = f"auth_test_{uuid4().hex}"
+        with psycopg.connect(TEST_DSN, autocommit=True) as db:
+            db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
+
+        def drop():
+            with psycopg.connect(TEST_DSN, autocommit=True) as db:
+                db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
+
+        self.addCleanup(drop)
+        options = conninfo_to_dict(TEST_DSN).get("options", "")
+        self.dsn = make_conninfo(TEST_DSN, options=f"{options} -c search_path={name}".strip())
+
+    def make_app(self, **env):
+        with patch.dict(os.environ, {**TEAM_ENV, **env, "REPLICA_DATABASE_URL": self.dsn}):
+            return create_app()
+
+    def make_store(self):
+        from server.pg_store import PostgresStore
+
+        return PostgresStore(self.dsn)
+
+
+if __name__ == "__main__":
+    unittest.main()

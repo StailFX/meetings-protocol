@@ -312,6 +312,32 @@ class FlowTest(unittest.TestCase):
             c1.post("/api/demo/seed", json={})
             self.assertEqual(len(c2.get("/api/tasks").json()["tasks"]), 5)
 
+    def test_assignee_can_reopen_completed_task(self):
+        self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)
+
+        def move(request_id, revision, status, actor="Олег"):
+            return self.client.post(
+                "/api/tasks/t5",
+                json={
+                    "requestId": request_id,
+                    "expectedRevision": revision,
+                    "actor": actor,
+                    "patch": {"status": status},
+                },
+            )
+
+        self.assertEqual(move("reopen-wrong", 1, "in_progress", "Анна").status_code, 403)
+        self.assertEqual(move("reopen-todo", 1, "todo").status_code, 409)
+        reopened = move("reopen-t5", 1, "in_progress")
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+        self.assertEqual(reopened.json()["status"], "in_progress")
+        self.assertEqual(reopened.json()["revision"], 2)
+        self.assertEqual(move("reopen-t5", 1, "in_progress").json(), reopened.json())
+        finished = move("finish-t5", 2, "done")
+        self.assertEqual(finished.status_code, 200, finished.text)
+        self.assertEqual(finished.json()["status"], "done")
+        self.assertEqual(finished.json()["revision"], 3)
+
     def test_cors_preflight_headers_samesite_and_header_session_auth(self):
         from unittest.mock import patch
 
@@ -351,10 +377,10 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(preflight.status_code, 204)
             self.assertEqual(preflight.headers.get("access-control-allow-origin"), origin)
             self.assertEqual(preflight.headers.get("access-control-allow-credentials"), "true")
-            self.assertEqual(preflight.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS")
+            self.assertEqual(preflight.headers.get("access-control-allow-methods"), "GET, POST, PATCH, DELETE, OPTIONS")
             self.assertEqual(
                 preflight.headers.get("access-control-allow-headers"),
-                "Content-Type, X-Replica-Session",
+                "Content-Type, X-Replica-Session, X-Request-Id",
             )
             self.assertEqual(preflight.headers.get("access-control-max-age"), "600")
             self.assertEqual(preflight.headers.get("vary"), "Origin")

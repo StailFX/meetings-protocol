@@ -26,7 +26,17 @@ TABLES = {
     "agendas": ("id", "owner", "data"),
     "imported_revisions": ("id", "owner", "meeting_id", "revision", "summary", "data"),
     "publications": ("id", "run_id", "owner", "snapshot"),
+    # Accounts (v1.3.0). Parents before children for PostgreSQL foreign keys.
+    # login_failures is transient and is not copied.
+    "users": ("id", "email", "password_hash", "name", "created_at"),
+    "teams": ("id", "name", "created_at"),
+    "memberships": ("team_id", "user_id", "role", "created_at"),
+    "invites": ("token_hash", "team_id", "role", "email", "expires_at", "used_at",
+                "created_by", "created_at"),
+    "auth_sessions": ("token_hash", "user_id", "team_id", "expires_at", "created_at"),
 }
+KEYS = {"memberships": ("team_id", "user_id"), "invites": ("token_hash",),
+        "auth_sessions": ("token_hash",)}
 
 
 @contextmanager
@@ -82,7 +92,7 @@ def read_batches(db, table, columns):
         )
     else:
         collation = '"C"' if postgres else "BINARY"
-        order = f"id COLLATE {collation}"
+        order = ", ".join(f"{key} COLLATE {collation}" for key in KEYS.get(table, ("id",)))
     # A server-side cursor keeps large PostgreSQL tables off the client's heap.
     cursor = db.cursor(name="domain_scan") if postgres else db.cursor()
     with closing(cursor):
