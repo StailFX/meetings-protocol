@@ -1,11 +1,13 @@
 """Loopback HTTP boundary for the single-browser meeting protocol pilot."""
 
 import hashlib
+import logging
 import os
 import re
 import secrets
 import threading
 import time
+import uuid
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,10 +18,15 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import auth
 from . import imported_meetings as imports
+from .auth import CONTRIBUTORS, WRITERS, Member, current_member, require_role
 from .store import FlowError, Store, phase, uid
+
+log = logging.getLogger("replica.api")
 
 
 Text = Annotated[
@@ -72,6 +79,7 @@ class Answer(Revision):
     title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)]
     assignee: Name | None
     dueDate: str | None
+    assigneeUserId: Name | None = None
 
     @field_validator("dueDate")
     @classmethod
@@ -94,10 +102,12 @@ class TaskPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignmentState: Literal["accepted", "rejected"] | None = None
     status: Literal["todo", "in_progress", "done"] | None = None
+    assigneeUserId: Name | None = None
 
 
 class TaskUpdate(Revision):
-    actor: Name
+    # Team mode derives the actor from the session; legacy mode still needs it.
+    actor: Name | None = None
     patch: TaskPatch
 
 
@@ -214,7 +224,7 @@ def build_run(body, imported=None):
         try:
             analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
         except ProviderError as exc:
-            raise FlowError(503, str(exc), code="provider_failed") from None
+            raise provider_failure(exc) from None
     else:
         analysis = {
             "decisions": [],
@@ -278,6 +288,86 @@ def build_run(body, imported=None):
         "phase": phase(actions),
         "mode": body["mode"],
     }
+
+
+PROVIDER_ERRORS = {
+    "provider_timeout": (504, "GigaChat не ответил вовремя — попробуйте ещё раз или выберите ручной разбор."),
+    "provider_quota": (429, "Лимит GigaChat исчерпан. Повторите позже или выберите ручной разбор."),
+    "provider_auth": (503, "GigaChat сейчас недоступен. Повторите позже или выберите ручной разбор."),
+    "provider_bad_output": (503, "Модель вернула некорректный результат — повторите или разберите вручную."),
+    "provider_unavailable": (503, "GigaChat сейчас недоступен. Повторите или выберите ручной разбор."),
+}
+STATUS_CODES = {
+    400: "bad_request", 401: "unauthenticated", 403: "forbidden", 404: "not_found",
+    405: "method_not_allowed", 409: "conflict", 410: "gone", 413: "too_large",
+    415: "unsupported_media_type", 422: "validation", 425: "in_progress",
+    429: "rate_limited", 500: "internal", 503: "unavailable", 504: "timeout",
+}
+FIELD_TEXTS = {
+    "missing": "Заполните поле.",
+    "string_too_short": "Заполните поле.",
+    "too_short": "Добавьте хотя бы одно значение.",
+    "string_too_long": "Слишком длинное значение.",
+    "too_long": "Слишком много значений.",
+    "literal_error": "Недопустимое значение.",
+    "extra_forbidden": "Лишнее поле.",
+    "json_invalid": "Некорректный JSON.",
+}
+
+
+def provider_failure(exc):
+    code = getattr(exc, "code", None) or "provider_unavailable"
+    status, text = PROVIDER_ERRORS.get(code, PROVIDER_ERRORS["provider_unavailable"])
+    # Technical details (stage, HTTP status) go to the log only.
+    log.warning("provider_error code=%s detail=%s", code, str(exc)[:200])
+    headers = {"Retry-After": "60"} if status == 429 else None
+    return FlowError(status, text, code=code, headers=headers)
+
+
+def validation_fields(errors):
+    fields = {}
+    for error in errors:
+        loc = [part for part in error.get("loc", ()) if isinstance(part, str) and part != "body"]
+        key = ".".join(loc) or "body"
+        kind = error.get("type", "")
+        if kind == "value_error":
+            # Our validators raise Russian messages; pydantic prefixes them.
+            text = str(error.get("msg", "")).removeprefix("Value error, ")
+        else:
+            text = FIELD_TEXTS.get(kind, "Проверьте значение.")
+        fields.setdefault(key, text)
+    return fields
+
+
+class JsonTrustedHost(TrustedHostMiddleware):
+    """TrustedHostMiddleware that answers a bad Host with the JSON error shape."""
+
+    def __init__(self, app, **options):
+        async def reached(scope, receive, send):
+            scope["replica.host_ok"] = True
+            await app(scope, receive, send)
+
+        super().__init__(reached, **options)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await super().__call__(scope, receive, send)
+        rejected = False
+
+        async def guarded(message):
+            nonlocal rejected
+            if message["type"] == "http.response.start" and not scope.get("replica.host_ok"):
+                rejected = True
+                response = JSONResponse(
+                    {"detail": "Недопустимый адрес сервиса.", "code": "invalid_host"},
+                    status_code=400,
+                )
+                await response(scope, receive, send)
+                return
+            if not rejected:
+                await send(message)
+
+        await super().__call__(scope, receive, guarded)
 
 
 def _allowed_hosts():
@@ -376,67 +466,124 @@ def create_app(path=None):
     allowed_hosts, external_hosts = _allowed_hosts()
     cors_origins = _cors_origins()
     max_live_runs_per_hour = _positive_limit("REPLICA_MAX_LIVE_RUNS_PER_HOUR")
-    live_run_times = []
+    live_run_times = {}
     live_run_lock = threading.Lock()
 
-    def check_live_quota():
+    def check_live_quota(team):
+        """Reserve one live run for the team; returns a slot to refund on failure."""
         if max_live_runs_per_hour <= 0:
-            return
+            return None
         now = time.monotonic()
         cutoff = now - 3600.0
         with live_run_lock:
-            live_run_times[:] = [ts for ts in live_run_times if ts > cutoff]
-            if len(live_run_times) >= max_live_runs_per_hour:
+            times = [ts for ts in live_run_times.get(team, []) if ts > cutoff]
+            if len(times) >= max_live_runs_per_hour:
+                live_run_times[team] = times
+                retry = max(1, int(times[0] - cutoff) + 1)
                 raise FlowError(
                     429,
                     "Превышен часовой лимит разборов GigaChat. Повторите позже или используйте ручной разбор.",
                     code="live_quota_exceeded",
+                    headers={"Retry-After": str(retry)},
                 )
-            live_run_times.append(now)
+            times.append(now)
+            live_run_times[team] = times
+        return now
+
+    def refund_live_quota(team, slot):
+        if slot is None:
+            return
+        with live_run_lock:
+            times = live_run_times.get(team, [])
+            if slot in times:
+                times.remove(slot)
+
+    def flag(name):
+        return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+    # Accounts and roles are opt-in (REPLICA_AUTH=1). REPLICA_LEGACY_SESSION=1
+    # forces the anonymous sandbox even then: an instant rollback switch.
+    legacy_session = not flag("REPLICA_AUTH") or flag("REPLICA_LEGACY_SESSION")
     secure_cookies = os.environ.get("REPLICA_SECURE_COOKIES", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
     app = FastAPI(docs_url=None, redoc_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+    app.state.auth = auth.Auth(
+        store,
+        legacy=legacy_session,
+        # Cross-site (BroJS) cookies need SameSite=None, which browsers only accept with Secure.
+        secure_cookie=secure_cookies or bool(cors_origins),
+        samesite="none" if cors_origins else "strict",
+        legacy_owner=owner,
+    )
+    app.add_middleware(JsonTrustedHost, allowed_hosts=allowed_hosts)
+
+    def add_cors_headers(request, response):
+        origin = request.headers.get("origin")
+        if origin in cors_origins:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Expose-Headers"] = "Retry-After, X-Request-Id"
+            existing_vary = [
+                item.strip()
+                for item in response.headers.get("Vary", "").split(",")
+                if item.strip()
+            ]
+            if "Origin" not in existing_vary:
+                existing_vary.append("Origin")
+            response.headers["Vary"] = ", ".join(existing_vary)
+        return response
+
+    def internal_error(request, exc):
+        request_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex
+        # Only the type and route: messages may carry SQL parameters or user text.
+        log.error(
+            "internal_error type=%s method=%s path=%s request_id=%s",
+            type(exc).__name__,
+            request.method,
+            request.url.path,
+            request_id,
+        )
+        response = JSONResponse(
+            {
+                "detail": "Внутренняя ошибка сервиса. Повторите позже.",
+                "code": "internal",
+                "requestId": request_id,
+            },
+            status_code=500,
+            headers={"Cache-Control": "no-store", "X-Request-Id": request_id},
+        )
+        return add_cors_headers(request, response)
 
     @app.middleware("http")
     async def local_pilot(request, call_next):
         origin = request.headers.get("origin")
-
-        def add_cors_headers(response):
-            if origin in cors_origins:
-                response.headers["Access-Control-Allow-Origin"] = origin
-                response.headers["Access-Control-Allow-Credentials"] = "true"
-                existing_vary = [
-                    item.strip()
-                    for item in response.headers.get("Vary", "").split(",")
-                    if item.strip()
-                ]
-                if "Origin" not in existing_vary:
-                    existing_vary.append("Origin")
-                response.headers["Vary"] = ", ".join(existing_vary)
-            return response
+        supplied = request.headers.get("x-request-id", "")
+        request.state.request_id = (
+            supplied if re.fullmatch(r"[A-Za-z0-9-]{8,64}", supplied) else uuid.uuid4().hex
+        )
 
         if request.method == "OPTIONS" and request.url.path.startswith("/api/"):
             if origin not in cors_origins:
                 return JSONResponse(
-                    {"detail": "Недопустимый источник запроса."}, status_code=403
+                    {"detail": "Недопустимый источник запроса.", "code": "bad_origin"},
+                    status_code=403,
                 )
             response = Response(status_code=204)
             response.headers.update(
                 {
                     "Access-Control-Allow-Origin": origin,
                     "Access-Control-Allow-Credentials": "true",
-                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, X-Replica-Session",
+                    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Replica-Session, X-Request-Id",
                     "Access-Control-Max-Age": "600",
                     "Vary": "Origin",
                 }
             )
             return response
-        if request.method == "POST":
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             if origin:
                 parsed = urlparse(origin)
                 host = (parsed.hostname or "").lower()
@@ -447,31 +594,69 @@ def create_app(path=None):
                     and host in external_hosts
                 )
                 if not (is_loopback or is_allowed_external or origin in cors_origins):
-                    return add_cors_headers(JSONResponse(
-                        {"detail": "Недопустимый источник запроса."}, status_code=403
+                    return add_cors_headers(request, JSONResponse(
+                        {"detail": "Недопустимый источник запроса.", "code": "bad_origin"},
+                        status_code=403,
                     ))
             if (
-                request.headers.get("content-type", "").split(";")[0]
+                request.method != "DELETE"
+                and request.headers.get("content-type", "").split(";")[0]
                 != "application/json"
             ):
-                return add_cors_headers(JSONResponse({"detail": "Ожидается JSON."}, status_code=415))
-        response = await call_next(request)
+                return add_cors_headers(request, JSONResponse(
+                    {"detail": "Ожидается JSON.", "code": "unsupported_media_type"},
+                    status_code=415,
+                ))
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # noqa: BLE001 - last-resort JSON with CORS
+            return internal_error(request, exc)
         response.headers["Cache-Control"] = "no-store"
-        return add_cors_headers(response)
+        response.headers["X-Request-Id"] = request.state.request_id
+        return add_cors_headers(request, response)
 
     @app.exception_handler(FlowError)
     async def flow_error(request, exc):
-        payload = {"detail": str(exc)}
-        if exc.code:
-            payload["code"] = exc.code
-        return JSONResponse(payload, status_code=exc.status)
+        payload = {"detail": str(exc), "code": exc.code or STATUS_CODES.get(exc.status, "error")}
+        headers = dict(exc.headers or {})
+        if "Retry-After" in headers:
+            payload["retryAfter"] = int(headers["Retry-After"])
+        if getattr(exc, "fields", None):
+            payload["fields"] = exc.fields
+        return JSONResponse(payload, status_code=exc.status, headers=headers or None)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
         return JSONResponse(
-            {"detail": "Проверьте поля запроса, формат даты и часовой пояс."},
+            {
+                "detail": "Проверьте поля запроса, формат даты и часовой пояс.",
+                "code": "validation",
+                "fields": validation_fields(exc.errors()),
+            },
             status_code=422,
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, exc):
+        texts = {
+            404: "Не найдено.",
+            405: "Метод не поддерживается.",
+        }
+        return JSONResponse(
+            {
+                "detail": texts.get(exc.status_code, "Запрос не выполнен."),
+                "code": STATUS_CODES.get(exc.status_code, "error"),
+            },
+            status_code=exc.status_code,
+            headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled(request, exc):
+        # Backstop for errors outside the middleware (it handles the rest).
+        return internal_error(request, exc)
+
+    app.include_router(auth.router)
 
     @app.get("/api/health")
     def health():
@@ -479,6 +664,12 @@ def create_app(path=None):
 
     @app.get("/api/session")
     def session(request: Request, response: Response):
+        if not legacy_session:
+            # Team mode: no anonymous workspaces. Clients sign in via /api/auth/*.
+            authenticated = any(
+                app.state.auth.resolve(token) for token in auth.request_tokens(request)
+            )
+            return {"ok": True, "mode": "team", "authenticated": authenticated}
         cookie_token = request.cookies.get(COOKIE, "")
         header_token = request.headers.get("x-replica-session", "")
         token = cookie_token if re.fullmatch(r"[0-9a-fA-F]{64}", cookie_token) else header_token
@@ -497,21 +688,28 @@ def create_app(path=None):
         )
         return {"ok": True, "sessionToken": token}
 
+    readers = Depends(current_member)
+    writers = Depends(require_role(*WRITERS))
+    contributors = Depends(require_role(*CONTRIBUTORS))
+
+    def team_members(member: Member):
+        return None if member.legacy else app.state.auth.members(member.team_id)
+
     @app.post("/api/meetings")
-    def save_meeting(command: imports.MeetingImport, user=Depends(owner)):
-        return imports.save_meeting(store, user, command)
+    def save_meeting(command: imports.MeetingImport, member: Member = writers):
+        return imports.save_meeting(store, member.owner, command)
 
     @app.get("/api/meetings")
-    def list_meetings(user=Depends(owner)):
-        return {"meetings": imports.list_meetings(store, user)}
+    def list_meetings(member: Member = readers):
+        return {"meetings": imports.list_meetings(store, member.owner)}
 
     @app.get("/api/meetings/{meeting_id}")
-    def get_meeting(meeting_id: str, sourceRevisionId: str | None = None, user=Depends(owner)):
-        return imports.get_meeting(store, user, meeting_id, sourceRevisionId)
+    def get_meeting(meeting_id: str, sourceRevisionId: str | None = None, member: Member = readers):
+        return imports.get_meeting(store, member.owner, meeting_id, sourceRevisionId)
 
     @app.get("/api/runs")
-    def list_runs(user=Depends(owner)):
-        runs = store.list_runs(user)
+    def list_runs(member: Member = readers):
+        runs = store.list_runs(member.owner)
         meetings = [
             {
                 "id": r["meetingId"],
@@ -532,82 +730,109 @@ def create_app(path=None):
         ]
         return {"meetings": meetings}
 
+    def guarded_build(team, mode, build):
+        slot = check_live_quota(team) if mode == "live" else None
+        try:
+            return build()
+        except FlowError as exc:
+            if (exc.code or "").startswith("provider_"):
+                # A failed provider call must not burn the team's hourly quota.
+                refund_live_quota(team, slot)
+            raise
+
     @app.post("/api/runs")
-    def start(command: Start, user=Depends(owner)):
+    def start(command: Start, member: Member = writers):
+        user = member.owner
         if (command.meetingId is None) != (command.sourceRevisionId is None):
             raise FlowError(422, "Укажите встречу и редакцию.")
         if command.meetingId:
             body = command.model_dump()
             saved = imports.get_meeting(store, user, command.meetingId, command.sourceRevisionId)
-            def build_imported():
-                if command.mode == "live":
-                    check_live_quota()
-                return build_run(body, saved)
-
-            return store.start(user, body, build_imported)
+            return store.start(
+                user, body, lambda: guarded_build(user, command.mode, lambda: build_run(body, saved))
+            )
         # Deployed clients can retry receipt keys created before source references existed.
         body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
-        def build_new():
-            if command.mode == "live":
-                check_live_quota()
-            return build_run(body)
-
-        return store.start(user, body, build_new)
+        return store.start(
+            user, body, lambda: guarded_build(user, command.mode, lambda: build_run(body))
+        )
 
     @app.get("/api/runs/{run_id}")
-    def status(run_id: str, user=Depends(owner)):
-        return store.get(user, run_id)
+    def status(run_id: str, member: Member = readers):
+        return store.get(member.owner, run_id)
 
     @app.post("/api/runs/{run_id}/answer")
-    def answer(run_id: str, command: Answer, user=Depends(owner)):
-        return store.change(user, run_id, command.model_dump())
+    def answer(run_id: str, command: Answer, member: Member = writers):
+        body = command.model_dump()
+        # Older clients never send it; keep their receipt fingerprints stable.
+        if body.get("assigneeUserId") is None or member.legacy:
+            body.pop("assigneeUserId", None)
+        else:
+            if body["assignee"] is None or not any(
+                m["id"] == body["assigneeUserId"] for m in team_members(member)
+            ):
+                raise FlowError(
+                    422, "Выберите исполнителя из участников команды.",
+                    code="validation", fields={"assigneeUserId": "Участник не найден в команде."},
+                )
+        return store.change(member.owner, run_id, body)
 
     @app.post("/api/runs/{run_id}/publish")
-    def publish(run_id: str, command: Publish, user=Depends(owner)):
-        return store.change(user, run_id, command.model_dump(), publish=True)
+    def publish(run_id: str, command: Publish, member: Member = writers):
+        return store.change(
+            member.owner, run_id, command.model_dump(), publish=True,
+            members=team_members(member),
+        )
 
     @app.get("/api/sources/{meeting_id}")
-    def meeting_source(meeting_id: str, user=Depends(owner)):
-        return store.get_source(user, meeting_id)
+    def meeting_source(meeting_id: str, member: Member = readers):
+        return store.get_source(member.owner, meeting_id)
 
     @app.get("/api/sources/{meeting_id}/segments/{segment_id}")
-    def segment_source(meeting_id: str, segment_id: str, user=Depends(owner)):
-        return store.get_source(user, meeting_id, segment_id)
+    def segment_source(meeting_id: str, segment_id: str, member: Member = readers):
+        return store.get_source(member.owner, meeting_id, segment_id)
 
     @app.get("/api/tasks")
-    def tasks(user=Depends(owner)):
-        return {"tasks": store.list_items(user, "tasks")}
+    def tasks(member: Member = readers):
+        return {"tasks": store.list_items(member.owner, "tasks")}
 
     @app.get("/api/tasks/{task_id}")
-    def get_task(task_id: str, user=Depends(owner)):
-        return store.get_task(user, task_id)
+    def get_task(task_id: str, member: Member = readers):
+        return store.get_task(member.owner, task_id)
 
     @app.post("/api/tasks/{task_id}")
-    def update_task(task_id: str, command: TaskUpdate, user=Depends(owner)):
-        return store.update_task(user, task_id, command.model_dump())
+    def update_task(task_id: str, command: TaskUpdate, member: Member = contributors):
+        body = command.model_dump()
+        if body["patch"].get("assigneeUserId") is None:
+            body["patch"].pop("assigneeUserId", None)
+        if member.legacy:
+            return store.update_task(member.owner, task_id, body)
+        return store.update_task(
+            member.owner, task_id, body, member=member, members=team_members(member)
+        )
 
     @app.get("/api/questions")
-    def questions(user=Depends(owner)):
-        return {"questions": store.list_items(user, "questions")}
+    def questions(member: Member = readers):
+        return {"questions": store.list_items(member.owner, "questions")}
 
     @app.post("/api/questions/{question_id}")
-    def update_question(question_id: str, command: QuestionUpdate, user=Depends(owner)):
-        return store.update_question(user, question_id, command.model_dump())
+    def update_question(question_id: str, command: QuestionUpdate, member: Member = contributors):
+        return store.update_question(member.owner, question_id, command.model_dump())
 
     @app.get("/api/agendas")
-    def list_agendas(user=Depends(owner)):
-        return {"agendas": store.list_items(user, "agendas")}
+    def list_agendas(member: Member = readers):
+        return {"agendas": store.list_items(member.owner, "agendas")}
 
     @app.get("/api/agendas/{agenda_id}")
-    def get_agenda(agenda_id: str, user=Depends(owner)):
-        return store.get_agenda(user, agenda_id)
+    def get_agenda(agenda_id: str, member: Member = readers):
+        return store.get_agenda(member.owner, agenda_id)
 
     @app.post("/api/agendas")
-    def save_agenda(command: AgendaSave, user=Depends(owner)):
-        return store.save_agenda(user, command.model_dump())
+    def save_agenda(command: AgendaSave, member: Member = writers):
+        return store.save_agenda(member.owner, command.model_dump())
 
     @app.post("/api/demo/seed")
-    def seed_demo(user=Depends(owner)):
-        return store.seed_demo(user)
+    def seed_demo(member: Member = writers):
+        return store.seed_demo(member.owner)
 
     return app
