@@ -685,6 +685,8 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       dispatch(setNotice('Правки сохранены.'))
     })
   }
+  const showBoard = context?.embedded && run?.actions.some(action => action.taskId)
+  const showPublish = !showBoard || (canEdit && run?.actions.some(action => !action.taskId))
   const selected = choices.filter(
     (id) => run?.actions.some((a) => a.id === id && !a.taskId && !question(a)) && !drafts[id],
   )
@@ -1038,16 +1040,23 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                 />
               ))}
               <PublishBar className="protocol-publish-bar">
-                <Button
-                  variant="primary"
-                  type="button"
-                  disabled={!canEdit || busy || !selected.length}
-                  onClick={publish}
-                >
-                  Опубликовать выбранные
-                </Button>
+                {showPublish && (
+                  <Button
+                    variant="primary"
+                    type="button"
+                    disabled={!canEdit || busy || !selected.length}
+                    onClick={publish}
+                  >
+                    Опубликовать выбранные
+                  </Button>
+                )}
                 {selected.length > 0 && (
                   <span className="protocol-publish-hint">Выбрано: {selected.length}</span>
+                )}
+                {showBoard && (
+                  <Button as="a" variant={showPublish ? 'secondary' : 'primary'} href={board} onClick={followBoard}>
+                    Открыть доску
+                  </Button>
                 )}
               </PublishBar>
             </section>
