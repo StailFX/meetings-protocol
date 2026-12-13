@@ -120,6 +120,11 @@ export const protocolGlobalStyles = css`
   .replica-protocol .protocol-picker {
     width: 300px;
     max-width: 100%;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .replica-protocol .protocol-picker [role='listbox'] {
+    width: 100%;
+    overflow-wrap: anywhere;
   }
   @container protocol (max-width: 840px) {
     .replica-protocol .protocol-nav {
