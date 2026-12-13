@@ -125,6 +125,43 @@ test('creates a manual run, saves one answer, restores the server revision and p
   expect(screen.getByRole('link', { name: 'Открыть доску' })).toBeTruthy()
 })
 
+test('embedded partial publication keeps publishing available and links to the board after the last task', async () => {
+  const navigate = jest.fn()
+  const context = { embedded: true, basePath: '/les#', route: '/protocols/run1', navigate, auth: { role: 'owner' } }
+  const actions = base.actions.map((action, i) => ({
+    ...action, assignee: 'Анна', dueDate: '2026-12-15', taskId: i === 0 ? 'task1' : null,
+  }))
+  fetch.mockImplementation(async path => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs/run1') return response({ ...base, actions })
+    if (path === '/api/runs/run1/publish') return response({
+      run: { ...base, revision: 2, actions: [actions[0], { ...actions[1], taskId: 'task2' }] },
+      taskIds: ['task2'],
+    })
+    throw Error(path)
+  })
+  render(React.createElement(LiveProtocol, { context }))
+  const cards = await screen.findAllByRole('article')
+  const boardLink = () => screen.getByRole('link', { name: 'Открыть доску' })
+  expect(boardLink().getAttribute('href')).toBe('/les#/board')
+  fireEvent.click(within(cards[1]).getByRole('checkbox'))
+  fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
+  await within(cards[1]).findByText('Опубликовано')
+  expect(screen.queryByRole('button', { name: 'Опубликовать выбранные' })).toBeNull()
+  fireEvent.click(boardLink())
+  expect(navigate).toHaveBeenCalledWith('/board')
+})
+
+test('embedded viewer can open the board from a restored fully published protocol', async () => {
+  const context = { embedded: true, basePath: '/meetings-intake#/', route: '/protocols/run1', auth: { role: 'viewer' } }
+  const run = { ...base, actions: [{ ...base.actions[0], taskId: 'task1' }] }
+  fetch.mockImplementation(async path => response(path === '/api/session' ? { ok: true } : run))
+  render(React.createElement(LiveProtocol, { context }))
+  await screen.findByText('Опубликовано')
+  expect(screen.getByRole('link', { name: 'Открыть доску' }).getAttribute('href')).toBe('/meetings-intake#/board')
+  expect(screen.queryByRole('button', { name: 'Опубликовать выбранные' })).toBeNull()
+})
+
 test('keeps drafts on cancel or Escape and discards only after confirmation', async () => {
   history.replaceState(null, '', '/?runId=run1')
   fetch.mockImplementation(async (path) => response(path === '/api/session' ? { ok: true } : base))
