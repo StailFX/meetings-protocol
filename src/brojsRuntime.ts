@@ -7,6 +7,7 @@ const BROJS_HOSTS = new Set(['ift-1.brojs.ru', 'static.brojs.ru'])
 export type BrojsVirtualModule = {
   getConfigValue?: (key: string) => unknown
   getFeatureValue?: (appName: string, key: string, fallback?: unknown) => unknown
+  getFeatures?: (appName: string) => Record<string, unknown> | undefined
   getNavigationValue?: (key: string) => unknown
 }
 
@@ -198,9 +199,22 @@ export async function loadBrojsRuntime(options?: {
       ? protocolApi
       : safeRead(() => vm?.getConfigValue?.('meetings-intake.api'))
 
+  const protocolMap = safeRead(() => vm?.getFeatures?.('meetings-protocol'))
+  const intakeMap = safeRead(() => vm?.getFeatures?.('meetings-intake'))
+  const protocolAi =
+    safeRead(() => vm?.getFeatureValue?.('meetings-protocol', 'aiParse')) ?? protocolMap?.aiParse
+  const intakeAi =
+    safeRead(() => vm?.getFeatureValue?.('meetings-intake', 'aiParse')) ?? intakeMap?.aiParse
   const rawAiParse =
-    safeRead(() => vm?.getFeatureValue?.('meetings-protocol', 'aiParse')) ??
-    safeRead(() => vm?.getFeatureValue?.('meetings-intake', 'aiParse'))
+    protocolAi !== undefined
+      ? protocolAi
+      : protocolMap && typeof protocolMap === 'object'
+        ? false
+        : intakeAi !== undefined
+          ? intakeAi
+          : intakeMap && typeof intakeMap === 'object'
+            ? false
+            : undefined
 
   const rawBoardHref = safeRead(() => vm?.getNavigationValue?.('meetings-board.main'))
 

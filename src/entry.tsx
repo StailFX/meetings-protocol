@@ -44,9 +44,7 @@ function ProtocolApp({
   const search = typeof location !== 'undefined' ? location.search : ''
   const resolvedAiParse =
     aiParseEnabled ??
-    (context?.embedded
-      ? (context.flags?.aiParse ?? true)
-      : resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true))
+    resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
   const [localStore] = useState(() => store ?? createProtocolStore({ aiParseEnabled: resolvedAiParse }))
   const activeStore = store ?? localStore
 
@@ -134,9 +132,7 @@ export function mount(
   if (isElement(arg1)) {
     const context = arg2 as ProtocolContext | undefined
     const search = typeof location !== 'undefined' ? location.search : ''
-    const aiParseEnabled = context?.embedded
-      ? (context.flags?.aiParse ?? true)
-      : resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
+    const aiParseEnabled = resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
     const store = createProtocolStore({ aiParseEnabled })
     const root = createRoot(arg1)
     root.render(<ProtocolApp context={context} aiParseEnabled={aiParseEnabled} store={store} />)

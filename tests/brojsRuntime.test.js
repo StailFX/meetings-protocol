@@ -126,4 +126,17 @@ describe('resolveSafeBoardHref & loadBrojsRuntime', () => {
       boardHref: '/board',
     })
   })
+
+  test('treats aiParse omitted from BroJS getFeatures(meetings-protocol) as disabled (unchecked)', async () => {
+    const runtime = await loadBrojsRuntime({
+      location: { hostname: 'ift-1.brojs.ru', search: '' },
+      system: {
+        import: async () => ({
+          getFeatures: (app) => (app === 'meetings-protocol' ? {} : undefined),
+          getFeatureValue: () => undefined,
+        }),
+      },
+    })
+    expect(runtime.aiParseEnabled).toBe(false)
+  })
 })
