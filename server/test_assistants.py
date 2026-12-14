@@ -588,6 +588,48 @@ class AssistantsAgentTests(unittest.TestCase):
         self.assertLessEqual(sum(it["minutes"] for it in empty["items"]), 5)
         self.assertTrue(all(it["minutes"] >= 2 and it["ref"] is None for it in empty["items"]))
 
+    def test_agenda_null_lead_normalizes_without_repair(self):
+        from server import assistants
+
+        null_lead_agenda = {
+            "title": "Обсуждение открытого вопроса",
+            "items": [
+                {
+                    "title": "Какой язык нужен для второй версии?",
+                    "lead": None,
+                    "minutes": 10,
+                    "ref": {"kind": "question", "id": "q-open", "meetingId": "m1"},
+                    "reason": "Открытый вопрос без зафиксированного решения.",
+                }
+            ],
+        }
+        calls, client_factory = _mock_gigachat_transport([null_lead_agenda])
+        with (
+            patch.object(provider, "_client", side_effect=client_factory),
+            patch.object(provider, "_RETRY_429_DELAY", 0),
+            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-cred"}, clear=True),
+        ):
+            res = assistants.suggest_agenda(
+                [],
+                [SAMPLE_QUESTIONS[0]],
+                SAMPLE_TITLES,
+                budget_minutes=15,
+                meeting_date="2026-12-14",
+                mode="live",
+            )
+
+        comp_calls = [c for c in calls if "chat/completions" in str(c.url)]
+        self.assertEqual(len(comp_calls), 1)
+        sent_user_payload = json.loads(
+            json.loads(comp_calls[0].content.decode("utf-8"))["messages"][1]["content"]
+        )
+        self.assertEqual(sent_user_payload["sources"][0]["lead"], "")
+        self.assertEqual(res["mode"], "live")
+        self.assertEqual(res["agentMeta"]["attempts"], 1)
+        self.assertEqual(res["agentMeta"]["repairs"], 0)
+        self.assertEqual(res["items"][0]["lead"], "")
+        self.assertIsInstance(res["items"][0]["lead"], str)
+
     def test_assistants_share_oauth_cache_with_provider(self):
         from server import assistants
 

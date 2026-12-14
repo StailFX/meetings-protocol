@@ -90,7 +90,7 @@ class DigestOutput(BaseModel):
 class AgendaSuggestedItem(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     title: AgendaItemTitleText
-    lead: LeadText = ""
+    lead: LeadText | None = ""
     minutes: int = Field(strict=True, ge=1, le=480)
     ref: SourceRef | None = None
     reason: ReasonText
@@ -967,7 +967,7 @@ def _agenda_prepare(state: AgendaState) -> dict:
             "ref": src["ref"],
             "priority": src["tier"],
             "title": src["title"],
-            "lead": src["lead"] or None,
+            "lead": src["lead"],
             "dueDate": src["dueDate"],
             "meetingTitle": src["meetingTitle"],
         }
@@ -1078,7 +1078,7 @@ def _agenda_verify(state: AgendaState) -> dict:
         [
             {
                 "title": item.title,
-                "lead": item.lead,
+                "lead": item.lead or "",
                 "minutes": item.minutes,
                 "ref": _format_ref(item.ref),
                 "reason": item.reason,
