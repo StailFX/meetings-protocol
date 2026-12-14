@@ -3,6 +3,14 @@
 Все заметные изменения проекта фиксируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Семантическому версионированию](https://semver.org/lang/ru/).
 
+## [1.6.0] - 2026-12-14
+
+### Добавлено
+- **Живой SSE-прогресс разбора (`POST /api/runs/stream` и `LiveProtocol.tsx`)**: потоковая передача этапов LangGraph (`plan`, `chunk_start`, `chunk_repair`, `chunk_done`, `finalize`) с заголовком `X-Accel-Buffering: no`, 15-секундными heartbeat-пингами, `@replica/ui` `ProgressBar`, сохранением квитанции идемпотентности и прозрачным фоллбэком на `POST /api/runs`.
+- **Адаптивная параллельность и общий шлюз `429` (`server/provider.py`)**: `GIGACHAT_MAX_CONCURRENCY` (авто `1` на `GIGACHAT_API_PERS`, `3` на `GIGACHAT_API_B2B`/`GIGACHAT_API_CORP`), общий семафор `gigachat_slot()` для всех трёх агентов, однократный jitter-ретрай на `HTTP 429` и сбор телеметрии токенов `agentMeta.tokens`.
+- **Новые LangGraph-агенты Follow-up Digest и Agenda Copilot (`server/assistants.py`)**: эндпоинты `POST /api/followup/digest` (`readers`) и `POST /api/agendas/suggest` (`writers`) со строгой проверкой ссылок на реальные ID в БД, нормализацией бюджета минут, отдельной квотой `REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR` (дефолт 30/ч) и мягким детерминированным фоллбэком при выключенном `aiParse`, сбое модели или исчерпании квоты.
+- **Автономный Golden Eval (`server/eval_dataset.json`, `tools/eval_agent.py`)**: набор из 10 эталонных русских сценариев и CLI-раннер для замера Action Recall/Precision, Assignee/DueDate Accuracy, детекции дублей, устойчивости к prompt-injection, латентности и расхода токенов.
+
 ## [1.5.0] - 2026-12-14
 
 ### Добавлено
