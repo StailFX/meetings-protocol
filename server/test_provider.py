@@ -831,3 +831,502 @@ class ProviderTests(unittest.TestCase):
                 SEGMENTS, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
             )
         self.assertNotIn("tokens", res["agentMeta"])
+
+
+def _parse_sse_frames(body_text):
+    frames = []
+    comments = []
+    event_name = None
+    data_lines = []
+    for raw_line in body_text.splitlines():
+        if raw_line == "":
+            if event_name is not None or data_lines:
+                payload = "\n".join(data_lines)
+                frames.append(
+                    (event_name or "message", json.loads(payload) if payload else None)
+                )
+                event_name = None
+                data_lines = []
+            continue
+        if raw_line.startswith(":"):
+            comments.append(raw_line)
+            continue
+        field, _, value = raw_line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            event_name = value
+        elif field == "data":
+            data_lines.append(value)
+    if event_name is not None or data_lines:
+        payload = "\n".join(data_lines)
+        frames.append((event_name or "message", json.loads(payload) if payload else None))
+    return frames, comments
+
+
+class RunsStreamTests(unittest.TestCase):
+    ORIGIN = "https://ift-1.brojs.ru"
+    SECRET = "Секретная строка транскрипта 918273645"
+
+    def setUp(self):
+        if hasattr(provider, "clear_token_cache"):
+            provider.clear_token_cache()
+
+    def _make_client(self, **env_overrides):
+        import tempfile
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from server.app import create_app
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        db_path = Path(directory.name) / "stream.sqlite3"
+        env = {
+            "REPLICA_AUTH": "",
+            "REPLICA_LEGACY_SESSION": "",
+            "REPLICA_CORS_ORIGINS": self.ORIGIN,
+            "REPLICA_MAX_LIVE_RUNS_PER_HOUR": "",
+            "GIGACHAT_CREDENTIALS": "api-key",
+            **env_overrides,
+        }
+        with patch.dict(os.environ, env):
+            app = create_app(db_path)
+        client = TestClient(app, base_url="https://localhost", raise_server_exceptions=False)
+        token = client.get("/api/session").json()["sessionToken"]
+        client.headers["X-Replica-Session"] = token
+        client.headers["Origin"] = self.ORIGIN
+        return client
+
+    def test_runs_stream_emits_progress_and_complete_with_sse_headers(self):
+        client = self._make_client()
+        comp_calls = 0
+
+        def send(request):
+            nonlocal comp_calls
+            if request.url.path.endswith("oauth"):
+                return httpx.Response(
+                    200,
+                    json={"access_token": "sse-tok", "expires_at": 9_999_999_999_000},
+                )
+            comp_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": json.dumps(RESULT, ensure_ascii=False)},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 80,
+                        "completion_tokens": 30,
+                        "total_tokens": 110,
+                    },
+                },
+            )
+
+        payload = {
+            "requestId": "stream-live-1",
+            "transcript": "Анна: Я пришлю смету к пятнице.",
+            "participants": ["Анна", "Олег"],
+            "timeZone": "Europe/Moscow",
+            "meetingDate": "2026-12-09",
+            "mode": "live",
+        }
+        with (
+            patch.object(
+                provider,
+                "_client",
+                side_effect=lambda: httpx.Client(transport=httpx.MockTransport(send)),
+            ),
+            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "api-key"}),
+        ):
+            resp = client.post("/api/runs/stream", json=payload)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertTrue(resp.headers["content-type"].startswith("text/event-stream"))
+            self.assertEqual(resp.headers.get("x-accel-buffering"), "no")
+            self.assertEqual(resp.headers.get("cache-control"), "no-store")
+            self.assertEqual(resp.headers.get("access-control-allow-origin"), self.ORIGIN)
+
+            frames, _ = _parse_sse_frames(resp.text)
+            progress_stages = [data["stage"] for name, data in frames if name == "progress"]
+            self.assertEqual(
+                progress_stages, ["plan", "chunk_start", "chunk_done", "finalize"]
+            )
+            self.assertEqual(frames[-1][0], "complete")
+            run_data = frames[-1][1]
+            self.assertEqual(
+                run_data["agentMeta"]["tokens"],
+                {"prompt": 80, "completion": 30, "total": 110},
+            )
+            fetched = client.get(f"/api/runs/{run_data['runId']}")
+            self.assertEqual(fetched.status_code, 200)
+            self.assertEqual(run_data, fetched.json())
+            self.assertEqual(comp_calls, 1)
+
+            # Idempotent replay with same requestId returns complete without re-calling GigaChat
+            replay = client.post("/api/runs/stream", json=payload)
+            self.assertEqual(replay.status_code, 200, replay.text)
+            replay_frames, _ = _parse_sse_frames(replay.text)
+            self.assertEqual(replay_frames[-1][0], "complete")
+            self.assertEqual(replay_frames[-1][1], run_data)
+            self.assertEqual(comp_calls, 1)
+
+    def test_runs_stream_emits_safe_error_frame_and_refunds_quota_on_provider_failure(self):
+        client = self._make_client(REPLICA_MAX_LIVE_RUNS_PER_HOUR="1")
+        failure = provider.ProviderError(
+            f"GigaChat timeout while analyzing {self.SECRET}", "provider_timeout"
+        )
+        base_req = {
+            "transcript": self.SECRET,
+            "participants": ["Анна", "Олег"],
+            "timeZone": "Europe/Moscow",
+            "meetingDate": "2026-12-09",
+            "mode": "live",
+        }
+        with (
+            patch("server.provider.analyze", side_effect=failure),
+            self.assertLogs("replica.api", level="WARNING"),
+        ):
+            resp = client.post(
+                "/api/runs/stream",
+                json=dict(base_req, requestId="stream-fail-1"),
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertTrue(resp.headers["content-type"].startswith("text/event-stream"))
+        self.assertEqual(resp.headers.get("access-control-allow-origin"), self.ORIGIN)
+        self.assertNotIn(self.SECRET, resp.text)
+        self.assertNotIn("Traceback", resp.text)
+
+        frames, _ = _parse_sse_frames(resp.text)
+        self.assertEqual(frames[-1][0], "error")
+        err = frames[-1][1]
+        self.assertEqual(err["status"], 504)
+        self.assertEqual(err["code"], "provider_timeout")
+        self.assertIsInstance(err["detail"], str)
+
+        # Quota slot was refunded on provider_timeout, so the next live request succeeds
+        def fake_analyze(segments, meeting_date, time_zone, participants, **kwargs):
+            cb = kwargs.get("on_progress")
+            if cb:
+                cb({"stage": "plan", "chunks": 1})
+                cb({"stage": "finalize", "chunks": 1})
+            return {"actions": [], "decisions": [], "openQuestions": []}
+
+        with patch("server.provider.analyze", side_effect=fake_analyze):
+            ok = client.post(
+                "/api/runs/stream",
+                json=dict(base_req, requestId="stream-ok-2"),
+            )
+            self.assertEqual(ok.status_code, 200, ok.text)
+            ok_frames, _ = _parse_sse_frames(ok.text)
+            self.assertEqual(ok_frames[-1][0], "complete")
+            self.assertEqual(
+                [d["stage"] for n, d in ok_frames if n == "progress"],
+                ["plan", "finalize"],
+            )
+
+            # A second live run within the hour hits live_quota_exceeded inside the stream
+            limited = client.post(
+                "/api/runs/stream",
+                json=dict(base_req, requestId="stream-quota-3"),
+            )
+            self.assertEqual(limited.status_code, 200, limited.text)
+            lim_frames, _ = _parse_sse_frames(limited.text)
+            self.assertEqual(lim_frames[-1][0], "error")
+            self.assertEqual(lim_frames[-1][1]["status"], 429)
+            self.assertEqual(lim_frames[-1][1]["code"], "live_quota_exceeded")
+            self.assertGreater(lim_frames[-1][1]["retryAfter"], 0)
+
+    def test_runs_stream_supports_imported_meeting_id_and_source_revision(self):
+        client = self._make_client()
+        text = "Анна: сверю макет."
+        saved_resp = client.post(
+            "/api/meetings",
+            json={
+                "requestId": "imp-stream-1",
+                "title": "Совещание по макету",
+                "meetingDate": "2026-12-11",
+                "timeZone": "Europe/Moscow",
+                "participants": ["Анна"],
+                "transcript": {
+                    "sourceKind": "text",
+                    "schemaVersion": 1,
+                    "normalizerVersion": 1,
+                    "timingOrigin": None,
+                    "original": text,
+                    "words": [],
+                    "segments": [
+                        {
+                            "id": "s1",
+                            "ordinal": 0,
+                            "sourceStart": 0,
+                            "sourceEnd": len(text),
+                            "rawText": text,
+                            "speakerId": "Анна",
+                            "startMs": None,
+                            "endMs": None,
+                        }
+                    ],
+                },
+            },
+        )
+        self.assertEqual(saved_resp.status_code, 200, saved_resp.text)
+        saved = saved_resp.json()
+        mid, rid = saved["id"], saved["sourceRevisionId"]
+
+        resp = client.post(
+            "/api/runs/stream",
+            json={
+                "requestId": "imp-run-1",
+                "meetingId": mid,
+                "sourceRevisionId": rid,
+                "transcript": "Игнорируемый черновик",
+                "participants": ["Борис"],
+                "timeZone": "UTC",
+                "meetingTitle": "Другое название",
+                "meetingDate": "2026-01-01",
+                "mode": "manual",
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        frames, _ = _parse_sse_frames(resp.text)
+        self.assertEqual(
+            [data for name, data in frames if name == "progress"],
+            [{"stage": "manual"}],
+        )
+        self.assertEqual(frames[-1][0], "complete")
+        run = frames[-1][1]
+        self.assertEqual(run["meetingId"], mid)
+        self.assertEqual(run["sourceRevisionId"], rid)
+        self.assertEqual(run["meetingTitle"], "Совещание по макету")
+        self.assertEqual(run["participants"], ["Анна"])
+        self.assertEqual(run["actions"][0]["segmentId"], f"{rid}:s1")
+        self.assertEqual(run["actions"][0]["quote"], text)
+
+    def test_runs_stream_heartbeat_prestream_validation_and_safe_internal_error(self):
+        import server.app as app_mod
+
+        client = self._make_client()
+
+        # Pre-stream errors return standard JSON with CORS headers before opening SSE
+        mismatch = client.post(
+            "/api/runs/stream",
+            json={
+                "requestId": "bad-ref-1",
+                "meetingId": "m-only",
+                "transcript": "Анна: тест.",
+                "participants": ["Анна"],
+                "timeZone": "Europe/Moscow",
+                "meetingDate": "2026-12-09",
+                "mode": "manual",
+            },
+        )
+        self.assertEqual(mismatch.status_code, 422)
+        self.assertTrue(mismatch.headers["content-type"].startswith("application/json"))
+        self.assertEqual(mismatch.headers.get("access-control-allow-origin"), self.ORIGIN)
+
+        missing = client.post(
+            "/api/runs/stream",
+            json={
+                "requestId": "bad-ref-2",
+                "meetingId": "no-such-meeting",
+                "sourceRevisionId": "no-such-rev",
+                "transcript": "Анна: тест.",
+                "participants": ["Анна"],
+                "timeZone": "Europe/Moscow",
+                "meetingDate": "2026-12-09",
+                "mode": "manual",
+            },
+        )
+        self.assertEqual(missing.status_code, 404)
+        self.assertTrue(missing.headers["content-type"].startswith("application/json"))
+
+        # Heartbeat `: ping\n\n` emitted when worker pauses longer than heartbeat interval
+        def slow_analyze(segments, meeting_date, time_zone, participants, **kwargs):
+            time.sleep(0.06)
+            return {"actions": [], "decisions": [], "openQuestions": []}
+
+        with (
+            patch.object(app_mod, "SSE_HEARTBEAT_SECONDS", 0.015),
+            patch("server.provider.analyze", side_effect=slow_analyze),
+        ):
+            hb_resp = client.post(
+                "/api/runs/stream",
+                json={
+                    "requestId": "hb-1",
+                    "transcript": "Анна: проверка.",
+                    "participants": ["Анна"],
+                    "timeZone": "Europe/Moscow",
+                    "meetingDate": "2026-12-09",
+                    "mode": "live",
+                },
+            )
+        self.assertEqual(hb_resp.status_code, 200)
+        hb_frames, comments = _parse_sse_frames(hb_resp.text)
+        self.assertIn(": ping", comments)
+        self.assertEqual(hb_frames[-1][0], "complete")
+
+        # Unexpected exception inside stream logs safely without user text and emits 500 error frame
+        boom = RuntimeError(f"database error with {self.SECRET}")
+        with (
+            patch("server.store.Store.start", side_effect=boom),
+            self.assertLogs("replica.api", level="ERROR") as logs,
+        ):
+            err_resp = client.post(
+                "/api/runs/stream",
+                json={
+                    "requestId": "boom-1",
+                    "transcript": self.SECRET,
+                    "participants": ["Анна"],
+                    "timeZone": "Europe/Moscow",
+                    "meetingDate": "2026-12-09",
+                    "mode": "manual",
+                },
+            )
+        self.assertEqual(err_resp.status_code, 200)
+        err_frames, _ = _parse_sse_frames(err_resp.text)
+        self.assertEqual(err_frames[-1][0], "error")
+        err_payload = err_frames[-1][1]
+        self.assertEqual(err_payload["status"], 500)
+        self.assertEqual(err_payload["code"], "internal")
+        self.assertEqual(err_payload["requestId"], err_resp.headers["x-request-id"])
+        self.assertNotIn(self.SECRET, err_resp.text)
+        self.assertNotIn("Traceback", err_resp.text)
+        log_output = "\n".join(logs.output)
+        self.assertIn("RuntimeError", log_output)
+        self.assertNotIn(self.SECRET, log_output)
+        self.assertNotIn("database error", log_output)
+
+    def test_runs_stream_cors_content_type_auth_and_conflict(self):
+        import tempfile
+        from pathlib import Path
+        import yaml
+        from fastapi.testclient import TestClient
+        from server.app import create_app
+
+        # Verify compose.yaml exposes required agent env vars cleanly
+        compose_path = Path(__file__).resolve().parents[1] / "deploy" / "compose.yaml"
+        compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        api_env = compose["services"]["api"]["environment"]
+        for var in (
+            "GIGACHAT_SCOPE",
+            "GIGACHAT_MODEL",
+            "GIGACHAT_MAX_CONCURRENCY",
+            "REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR",
+        ):
+            self.assertIn(var, api_env)
+
+        client = self._make_client()
+
+        # Preflight OPTIONS /api/runs/stream
+        preflight = client.options("/api/runs/stream", headers={"Origin": self.ORIGIN})
+        self.assertEqual(preflight.status_code, 204)
+        self.assertEqual(preflight.headers.get("access-control-allow-origin"), self.ORIGIN)
+
+        # Bad Origin -> 403 JSON
+        bad_origin = client.post(
+            "/api/runs/stream",
+            json={
+                "requestId": "bad-orig",
+                "transcript": "Анна: тест.",
+                "participants": ["Анна"],
+                "timeZone": "Europe/Moscow",
+                "meetingDate": "2026-12-09",
+                "mode": "manual",
+            },
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+        self.assertEqual(bad_origin.json()["code"], "bad_origin")
+
+        # Bad Content-Type -> 415 JSON
+        bad_ct = client.post(
+            "/api/runs/stream",
+            content="raw",
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(bad_ct.status_code, 415)
+        self.assertEqual(bad_ct.json()["code"], "unsupported_media_type")
+
+        # Unauthenticated -> 401 JSON
+        anon = TestClient(client.app, base_url="https://localhost")
+        unauth = anon.post(
+            "/api/runs/stream",
+            json={
+                "requestId": "no-auth",
+                "transcript": "Анна: тест.",
+                "participants": ["Анна"],
+                "timeZone": "Europe/Moscow",
+                "meetingDate": "2026-12-09",
+                "mode": "manual",
+            },
+            headers={"Origin": self.ORIGIN},
+        )
+        self.assertEqual(unauth.status_code, 401)
+        self.assertEqual(unauth.json()["code"], "unauthenticated")
+
+        # Reusing requestId with a different payload emits 409 conflict SSE error frame
+        first_req = {
+            "requestId": "conflict-1",
+            "transcript": "Анна: первый текст.",
+            "participants": ["Анна"],
+            "timeZone": "Europe/Moscow",
+            "meetingDate": "2026-12-09",
+            "mode": "manual",
+        }
+        self.assertEqual(client.post("/api/runs/stream", json=first_req).status_code, 200)
+        conflict = client.post(
+            "/api/runs/stream",
+            json=dict(first_req, transcript="Анна: другой текст."),
+        )
+        self.assertEqual(conflict.status_code, 200)
+        conflict_frames, _ = _parse_sse_frames(conflict.text)
+        self.assertEqual(conflict_frames[-1][0], "error")
+        self.assertEqual(conflict_frames[-1][1]["status"], 409)
+        self.assertEqual(conflict_frames[-1][1]["code"], "conflict")
+
+        # Team mode: viewer gets 403 forbidden before stream opens
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "auth-stream.sqlite3"
+            with patch.dict(
+                os.environ,
+                {
+                    "REPLICA_AUTH": "1",
+                    "REPLICA_LEGACY_SESSION": "",
+                    "REPLICA_CORS_ORIGINS": self.ORIGIN,
+                },
+            ):
+                team_app = create_app(db_path)
+            team_client = TestClient(
+                team_app, base_url="https://localhost", headers={"Origin": self.ORIGIN}
+            )
+            owner = team_client.post(
+                "/api/auth/register",
+                json={
+                    "email": "owner@example.com",
+                    "password": "long enough pass",
+                    "name": "Ольга",
+                    "teamName": "Команда",
+                },
+            ).json()
+            invite = team_client.post(
+                "/api/team/invites",
+                json={"role": "viewer"},
+                headers={"X-Replica-Session": owner["sessionToken"]},
+            ).json()
+            viewer = team_client.post(
+                f"/api/invites/{invite['token']}/accept",
+                json={
+                    "email": "viewer@example.com",
+                    "password": "long enough pass",
+                    "name": "Виктор",
+                },
+            ).json()
+            forbidden = team_client.post(
+                "/api/runs/stream",
+                json=dict(first_req, requestId="viewer-stream"),
+                headers={"X-Replica-Session": viewer["sessionToken"]},
+            )
+            self.assertEqual(forbidden.status_code, 403)
+            self.assertEqual(forbidden.json()["code"], "forbidden")

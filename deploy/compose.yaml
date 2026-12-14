@@ -45,6 +45,10 @@ services:
       REPLICA_AUDIO_DIR: /data/audio
       REPLICA_ASR_URL: ${REPLICA_ASR_URL:-}
       GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
+      GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
+      GIGACHAT_MODEL: ${GIGACHAT_MODEL:-GigaChat-Max}
+      GIGACHAT_MAX_CONCURRENCY: ${GIGACHAT_MAX_CONCURRENCY:-}
+      REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR: ${REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR:-30}
       SBER_CA_BUNDLE: /app/ca.crt
     command: [python, -m, uvicorn, stage:create_app, --factory, --host, 0.0.0.0, --port, '8000', --no-access-log]
     volumes:

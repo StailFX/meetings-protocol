@@ -1,6 +1,8 @@
 """Loopback HTTP boundary for the single-browser meeting protocol pilot."""
 
+import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -16,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -36,6 +38,7 @@ Name = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)
 ]
 COOKIE = "replica_f2_session"
+SSE_HEARTBEAT_SECONDS = 15.0
 
 
 class Command(BaseModel):
@@ -193,7 +196,7 @@ def owner(request: Request):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def build_run(body, imported=None, existing_tasks=None):
+def build_run(body, imported=None, existing_tasks=None, on_progress=None):
     if imported is not None:
         body = dict(body, **{k: imported[k] for k in ("participants", "timeZone", "meetingDate")},
                     meetingTitle=imported["title"], transcript="\n".join(s["rawText"] for s in imported["transcript"]["segments"]))
@@ -222,19 +225,23 @@ def build_run(body, imported=None, existing_tasks=None):
         from .provider import analyze, ProviderError
 
         try:
+            kwargs = {}
             if existing_tasks:
-                analysis = analyze(
-                    segments,
-                    body["meetingDate"],
-                    body["timeZone"],
-                    people,
-                    existing_tasks=existing_tasks,
-                )
-            else:
-                analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
+                kwargs["existing_tasks"] = existing_tasks
+            if on_progress is not None:
+                kwargs["on_progress"] = on_progress
+            analysis = analyze(
+                segments,
+                body["meetingDate"],
+                body["timeZone"],
+                people,
+                **kwargs,
+            )
         except ProviderError as exc:
             raise provider_failure(exc) from None
     else:
+        if on_progress is not None:
+            on_progress({"stage": "manual"})
         analysis = {
             "decisions": [],
             "openQuestions": [],
@@ -334,6 +341,23 @@ def provider_failure(exc):
     log.warning("provider_error code=%s detail=%s", code, str(exc)[:200])
     headers = {"Retry-After": "60"} if status == 429 else None
     return FlowError(status, text, code=code, headers=headers)
+
+
+def flow_error_payload(exc):
+    payload = {
+        "detail": str(exc),
+        "code": exc.code or STATUS_CODES.get(exc.status, "error"),
+    }
+    headers = dict(exc.headers or {})
+    if "Retry-After" in headers:
+        payload["retryAfter"] = int(headers["Retry-After"])
+    if getattr(exc, "fields", None):
+        payload["fields"] = exc.fields
+    return payload, headers
+
+
+def sse_frame(event_name, data):
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def validation_fields(errors):
@@ -548,7 +572,7 @@ def create_app(path=None):
             response.headers["Vary"] = ", ".join(existing_vary)
         return response
 
-    def internal_error(request, exc):
+    def internal_error_payload(request, exc):
         request_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex
         # Only the type and route: messages may carry SQL parameters or user text.
         log.error(
@@ -558,12 +582,17 @@ def create_app(path=None):
             request.url.path,
             request_id,
         )
+        return {
+            "detail": "Внутренняя ошибка сервиса. Повторите позже.",
+            "code": "internal",
+            "requestId": request_id,
+        }
+
+    def internal_error(request, exc):
+        payload = internal_error_payload(request, exc)
+        request_id = payload["requestId"]
         response = JSONResponse(
-            {
-                "detail": "Внутренняя ошибка сервиса. Повторите позже.",
-                "code": "internal",
-                "requestId": request_id,
-            },
+            payload,
             status_code=500,
             headers={"Cache-Control": "no-store", "X-Request-Id": request_id},
         )
@@ -630,12 +659,7 @@ def create_app(path=None):
 
     @app.exception_handler(FlowError)
     async def flow_error(request, exc):
-        payload = {"detail": str(exc), "code": exc.code or STATUS_CODES.get(exc.status, "error")}
-        headers = dict(exc.headers or {})
-        if "Retry-After" in headers:
-            payload["retryAfter"] = int(headers["Retry-After"])
-        if getattr(exc, "fields", None):
-            payload["fields"] = exc.fields
+        payload, headers = flow_error_payload(exc)
         return JSONResponse(payload, status_code=exc.status, headers=headers or None)
 
     @app.exception_handler(RequestValidationError)
@@ -760,38 +784,99 @@ def create_app(path=None):
                 refund_live_quota(team, slot)
             raise
 
-    @app.post("/api/runs")
-    def start(command: Start, member: Member = writers):
-        user = member.owner
+    def prepare_run_start(user, command: Start, on_progress=None):
         if (command.meetingId is None) != (command.sourceRevisionId is None):
             raise FlowError(422, "Укажите встречу и редакцию.")
-
-        def run_builder(saved=None):
-            if command.mode == "live":
-                tasks_list = [
-                    t for t in store.list_items(user, "tasks") if t.get("status") != "done"
-                ]
-                return (
-                    build_run(body, saved, existing_tasks=tasks_list)
-                    if saved is not None
-                    else build_run(body, existing_tasks=tasks_list)
-                )
-            return build_run(body, saved) if saved is not None else build_run(body)
-
         if command.meetingId:
             body = command.model_dump()
             saved = imports.get_meeting(store, user, command.meetingId, command.sourceRevisionId)
-            return store.start(
-                user,
-                body,
-                lambda: guarded_build(user, command.mode, lambda: run_builder(saved)),
+        else:
+            # Deployed clients can retry receipt keys created before source references existed.
+            body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
+            saved = None
+
+        def run_builder():
+            kwargs = {}
+            if command.mode == "live":
+                kwargs["existing_tasks"] = [
+                    t for t in store.list_items(user, "tasks") if t.get("status") != "done"
+                ]
+            if on_progress is not None:
+                kwargs["on_progress"] = on_progress
+            return (
+                build_run(body, saved, **kwargs)
+                if saved is not None
+                else build_run(body, **kwargs)
             )
-        # Deployed clients can retry receipt keys created before source references existed.
-        body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
-        return store.start(
+
+        return lambda: store.start(
             user,
             body,
-            lambda: guarded_build(user, command.mode, lambda: run_builder()),
+            lambda: guarded_build(user, command.mode, run_builder),
+        )
+
+    @app.post("/api/runs")
+    def start(command: Start, member: Member = writers):
+        return prepare_run_start(member.owner, command)()
+
+    @app.post("/api/runs/stream")
+    async def start_stream(request: Request, command: Start, member: Member = writers):
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        closed = False
+
+        def emit(kind, payload):
+            if closed:
+                return
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+            except RuntimeError:
+                pass
+
+        run_start = prepare_run_start(
+            member.owner, command, on_progress=lambda event: emit("progress", dict(event))
+        )
+
+        def run_in_worker():
+            try:
+                run = run_start()
+            except FlowError as exc:
+                payload, _ = flow_error_payload(exc)
+                payload["status"] = exc.status
+                emit("error", payload)
+            except Exception as exc:  # noqa: BLE001 - safe SSE error without user data
+                payload = internal_error_payload(request, exc)
+                payload["status"] = 500
+                emit("error", payload)
+            else:
+                emit("complete", run)
+
+        async def event_generator():
+            nonlocal closed
+            worker = loop.run_in_executor(None, run_in_worker)
+            try:
+                while True:
+                    try:
+                        kind, payload = await asyncio.wait_for(
+                            queue.get(), timeout=SSE_HEARTBEAT_SECONDS
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        yield ": ping\n\n"
+                        continue
+                    yield sse_frame(kind, payload)
+                    if kind in ("complete", "error"):
+                        break
+                await worker
+            finally:
+                closed = True
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/api/runs/{run_id}")
