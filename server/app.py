@@ -193,7 +193,7 @@ def owner(request: Request):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def build_run(body, imported=None):
+def build_run(body, imported=None, existing_tasks=None):
     if imported is not None:
         body = dict(body, **{k: imported[k] for k in ("participants", "timeZone", "meetingDate")},
                     meetingTitle=imported["title"], transcript="\n".join(s["rawText"] for s in imported["transcript"]["segments"]))
@@ -222,7 +222,16 @@ def build_run(body, imported=None):
         from .provider import analyze, ProviderError
 
         try:
-            analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
+            if existing_tasks:
+                analysis = analyze(
+                    segments,
+                    body["meetingDate"],
+                    body["timeZone"],
+                    people,
+                    existing_tasks=existing_tasks,
+                )
+            else:
+                analysis = analyze(segments, body["meetingDate"], body["timeZone"], people)
         except ProviderError as exc:
             raise provider_failure(exc) from None
     else:
@@ -271,7 +280,7 @@ def build_run(body, imported=None):
         }
         for q in analysis["openQuestions"]
     ]
-    return {
+    run = {
         "runId": run_id,
         "meetingId": meeting_id,
         "meetingTitle": meeting_title,
@@ -288,6 +297,9 @@ def build_run(body, imported=None):
         "phase": phase(actions),
         "mode": body["mode"],
     }
+    if isinstance(analysis.get("agentMeta"), dict):
+        run["agentMeta"] = analysis["agentMeta"]
+    return run
 
 
 PROVIDER_ERRORS = {
@@ -753,16 +765,33 @@ def create_app(path=None):
         user = member.owner
         if (command.meetingId is None) != (command.sourceRevisionId is None):
             raise FlowError(422, "Укажите встречу и редакцию.")
+
+        def run_builder(saved=None):
+            if command.mode == "live":
+                tasks_list = [
+                    t for t in store.list_items(user, "tasks") if t.get("status") != "done"
+                ]
+                return (
+                    build_run(body, saved, existing_tasks=tasks_list)
+                    if saved is not None
+                    else build_run(body, existing_tasks=tasks_list)
+                )
+            return build_run(body, saved) if saved is not None else build_run(body)
+
         if command.meetingId:
             body = command.model_dump()
             saved = imports.get_meeting(store, user, command.meetingId, command.sourceRevisionId)
             return store.start(
-                user, body, lambda: guarded_build(user, command.mode, lambda: build_run(body, saved))
+                user,
+                body,
+                lambda: guarded_build(user, command.mode, lambda: run_builder(saved)),
             )
         # Deployed clients can retry receipt keys created before source references existed.
         body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
         return store.start(
-            user, body, lambda: guarded_build(user, command.mode, lambda: build_run(body))
+            user,
+            body,
+            lambda: guarded_build(user, command.mode, lambda: run_builder()),
         )
 
     @app.get("/api/runs/{run_id}")

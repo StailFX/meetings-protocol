@@ -205,6 +205,8 @@ class Store:
             if body[field] != action[field]:
                 action["origins"][field] = "manual"
                 action[field] = body[field]
+        if action["assignee"] and action["dueDate"]:
+            action.pop("clarificationHint", None)
 
     def publish(self, db, owner, run, ids, members=None):
         actions = {a["id"]: a for a in run["actions"]}
