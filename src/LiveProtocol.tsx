@@ -437,7 +437,9 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const [meetingDate, setMeetingDate] = useState(initialDate)
   const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow')
   const zones = useMemo(() => {
-    const options = getTimeZoneOptions(new Date(meetingDate + 'T12:00:00Z'))
+    const options = getTimeZoneOptions(new Date(meetingDate + 'T12:00:00Z')).map(option =>
+      option.value === 'Europe/Moscow' ? { ...option, label: option.label.replace('Europe/Moscow', 'Москва') } : option
+    )
     return options.some((option) => option.value === zone)
       ? options
       : [{ value: zone, label: zone }, ...options]

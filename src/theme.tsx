@@ -453,6 +453,10 @@ export const protocolGlobalStyles = css`
     }
   }
   @media (max-width: 700px) {
+    .replica-protocol .protocol-fields :is(input, textarea),
+    .replica-protocol .protocol-start :is(input, textarea) {
+      font-size: 16px;
+    }
     .replica-protocol .protocol-guide,
     .replica-protocol .protocol-sidebar {
       gap: 16px;
