@@ -698,8 +698,10 @@ def create_app(path=None):
 
     app.include_router(transcription.build_router(store, audio_owner))
 
-    def team_members(member: Member):
-        return None if member.legacy else app.state.auth.members(member.team_id)
+    def eligible_assignees(member: Member):
+        if member.legacy:
+            return None
+        return [m for m in app.state.auth.members(member.team_id) if m["role"] in CONTRIBUTORS]
 
     @app.post("/api/meetings")
     def save_meeting(command: imports.MeetingImport, member: Member = writers):
@@ -775,7 +777,7 @@ def create_app(path=None):
             body.pop("assigneeUserId", None)
         else:
             if body["assignee"] is None or not any(
-                m["id"] == body["assigneeUserId"] for m in team_members(member)
+                m["id"] == body["assigneeUserId"] for m in eligible_assignees(member)
             ):
                 raise FlowError(
                     422, "Выберите исполнителя из участников команды.",
@@ -787,7 +789,7 @@ def create_app(path=None):
     def publish(run_id: str, command: Publish, member: Member = writers):
         return store.change(
             member.owner, run_id, command.model_dump(), publish=True,
-            members=team_members(member),
+            members=eligible_assignees(member),
         )
 
     @app.get("/api/sources/{meeting_id}")
@@ -814,7 +816,7 @@ def create_app(path=None):
         if member.legacy:
             return store.update_task(member.owner, task_id, body)
         return store.update_task(
-            member.owner, task_id, body, member=member, members=team_members(member)
+            member.owner, task_id, body, member=member, members=eligible_assignees(member)
         )
 
     @app.get("/api/questions")
@@ -839,6 +841,6 @@ def create_app(path=None):
 
     @app.post("/api/demo/seed")
     def seed_demo(member: Member = writers):
-        return store.seed_demo(member.owner, team_members(member))
+        return store.seed_demo(member.owner, eligible_assignees(member))
 
     return app

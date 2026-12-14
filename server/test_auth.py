@@ -321,7 +321,7 @@ class AuthCase(unittest.TestCase):
     def published_task(self, lead, assignee="Мария", request="t", assignee_user=None):
         run = lead.post("/api/runs", json={
             "requestId": request + "-start", "transcript": "Подготовить смету.",
-            "participants": ["Мария", "Лев", "Ольга", "Гость"], "timeZone": "Europe/Moscow",
+            "participants": ["Мария", "Лев", "Ольга", "Гость", "Вера"], "timeZone": "Europe/Moscow",
             "meetingDate": "2026-12-11", "mode": "manual",
         })
         self.assertEqual(run.status_code, 200, run.text)
@@ -466,6 +466,24 @@ class AuthCase(unittest.TestCase):
         member = clients["member"].post(f"/api/questions/{question_id}", json={
             "requestId": "qm", "expectedRevision": revision, "status": "closed"})
         self.assertEqual(member.status_code, 200, member.text)
+
+    def test_viewer_cannot_receive_an_assignment(self):
+        _, clients, ids = self.team()
+        lead = clients["lead"]
+        task = self.published_task(lead, assignee="Вера")
+        self.assertNotIn("assigneeUserId", task)
+        response = lead.post(f"/api/tasks/{task['id']}", json={
+            "requestId": "viewer-reassign", "expectedRevision": 1,
+            "patch": {"assigneeUserId": ids["viewer"]}})
+        self.assertEqual(response.status_code, 422)
+        run = lead.post("/api/runs", json={
+            "requestId": "r", "transcript": "Смета.", "participants": ["Вера"],
+            "timeZone": "Europe/Moscow", "meetingDate": "2026-12-11", "mode": "manual"}).json()
+        response = lead.post(f"/api/runs/{run['runId']}/answer", json={
+            "requestId": "a", "expectedRevision": 1, "actionId": run["actions"][0]["id"],
+            "title": "Смета", "assignee": "Вера", "dueDate": "2026-12-15",
+            "assigneeUserId": ids["viewer"]})
+        self.assertEqual(response.status_code, 422)
 
     def test_unknown_assignee_user_rejected_at_answer(self):
         app, clients, _ = self.team()

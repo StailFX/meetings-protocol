@@ -1040,8 +1040,9 @@ def _assignee_user(action, members):
     if members is None:
         return None
     ids = {m["id"] for m in members}
-    if action.get("assigneeUserId") in ids:
-        return action["assigneeUserId"]
+    if action.get("assigneeUserId"):
+        # A removed or demoted explicit pick must not silently switch to a namesake.
+        return action["assigneeUserId"] if action["assigneeUserId"] in ids else None
     same = [m["id"] for m in members if m["name"].strip().casefold() == (action.get("assignee") or "").strip().casefold()]
     return same[0] if len(same) == 1 else None
 
