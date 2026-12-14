@@ -652,3 +652,59 @@ test('editor can connect a spoken name to an eligible team account before publis
   await screen.findByText('Правки сохранены.')
   expect(answer).toMatchObject({assignee:'Анна', assigneeUserId:'m1'})
 })
+
+test('renders agent verification metadata, clarificationHint, and relatedTask jump link without vendor jargon', async () => {
+  const navigate = jest.fn()
+  const run = {
+    ...base,
+    mode: 'live',
+    meetingTitle: 'Разбор релиза',
+    agentMeta: {
+      model: 'GigaChat-Max',
+      chunks: 2,
+      attempts: 3,
+      repairs: 1,
+      relatedMatches: 1,
+      durationMs: 920,
+    },
+    actions: [
+      {
+        ...base.actions[0],
+        assignee: 'Анна',
+        dueDate: null,
+        clarificationHint: 'Срок «как можно скорее» нельзя однозначно перевести в календарную дату.',
+        relatedTask: {
+          id: 'task-dup-42',
+          title: 'Отправить клиенту обновлённую смету',
+          status: 'in_progress',
+          assignee: 'Анна',
+          dueDate: '2026-12-15',
+        },
+      },
+    ],
+  }
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs/run1') return response(run)
+    throw Error(path)
+  })
+  render(
+    React.createElement(LiveProtocol, {
+      context: { embedded: true, route: '/protocols/run1', navigate },
+    }),
+  )
+  await screen.findByRole('heading', { name: 'Разбор релиза' })
+  expect(
+    screen.getByText('Цитаты проверены по расшифровке · фрагментов: 2 · автоисправлений: 1 · похожих на доске: 1'),
+  ).toBeTruthy()
+  expect(document.body.textContent).not.toMatch(/GigaChat/)
+  const card = within((await screen.findAllByRole('article'))[0])
+  expect(
+    card.getByText('Срок «как можно скорее» нельзя однозначно перевести в календарную дату.'),
+  ).toBeTruthy()
+  expect(card.getByText(/Возможный дубль на доске/)).toBeTruthy()
+  expect(card.getByText('Отправить клиенту обновлённую смету')).toBeTruthy()
+  expect(card.getByText('В работе · Анна · 15 декабря 2026')).toBeTruthy()
+  fireEvent.click(card.getByRole('button', { name: 'Открыть задачу ↗' }))
+  expect(navigate).toHaveBeenCalledWith('/board/tasks/task-dup-42')
+})

@@ -3,12 +3,29 @@ import { ApiError, createApiClient } from '@replica/ui/api'
 export { ApiError }
 
 export type Fields = { assigneeUserId?: string | null; title: string; assignee: string | null; dueDate: string | null }
+export type RelatedTask = {
+  id: string
+  title: string
+  status: string
+  assignee?: string | null
+  dueDate?: string | null
+}
+export type AgentMeta = {
+  model: string
+  chunks: number
+  attempts: number
+  repairs: number
+  relatedMatches: number
+  durationMs?: number
+}
 export type Action = Fields & {
   id: string
   segmentId: string
   quote: string
   taskId: string | null
   origins?: Partial<Record<keyof Fields, 'source' | 'manual'>>
+  clarificationHint?: string
+  relatedTask?: RelatedTask
 }
 export type Run = {
   runId: string
@@ -24,6 +41,7 @@ export type Run = {
   segments: { id: string; text: string }[]
   decisions: { text: string; segmentId: string }[]
   openQuestions: { text: string; segmentId: string }[]
+  agentMeta?: AgentMeta
 }
 
 export const activeRunKey = 'replica.protocol.active.v1'

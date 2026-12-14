@@ -105,6 +105,13 @@ export const HeroMeta = styled.p`
   line-height: 1.45;
 `
 
+export const HeroAgentMeta = styled.p`
+  margin-top: 4px !important;
+  color: #b7dcc5;
+  font-size: 12.5px;
+  line-height: 1.4;
+`
+
 const HeroWaveTrack = styled.div`
   position: absolute;
   right: 3.5%;
@@ -354,6 +361,48 @@ export const QuoteBox = styled.div`
   border-radius: 12px;
   background: #f1f5e9;
   border: 1px solid #e0e9d4;
+`
+
+export const ClarificationHint = styled.p`
+  margin: 4px 0 12px;
+  color: ${({ theme }) => resolveTheme(theme).muted};
+  font-size: 0.86rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+`
+
+export const RelatedTaskBanner = styled.div`
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #d9d2b0;
+  border-left: 4px solid #9a6b16;
+  background: #fcf8eb;
+  color: #3d2c0a;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
+
+  > div {
+    min-width: 0;
+    flex: 1 1 220px;
+    overflow-wrap: anywhere;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  .protocol-related-meta {
+    margin-top: 2px;
+    color: #6b5323;
+    font-size: 0.82rem;
+  }
 `
 
 export const SectionHead = styled.div`

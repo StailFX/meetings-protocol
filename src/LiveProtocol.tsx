@@ -41,9 +41,11 @@ import {
   ActionBar,
   ActionCard,
   AlertBanner,
+  ClarificationHint,
   CountBadge,
   FlagNoticeBanner,
   FormPanel,
+  HeroAgentMeta,
   HeroBanner,
   HeroBody,
   HeroMeta,
@@ -56,6 +58,7 @@ import {
   ProtocolSurface,
   PublishBar,
   QuoteBox,
+  RelatedTaskBanner,
   SectionHead,
   SidebarNoteCard,
   StartGrid,
@@ -210,6 +213,22 @@ function message(error: unknown, creating = false) {
   return error instanceof Error ? error.message : 'Не удалось выполнить запрос.'
 }
 
+const taskStatusLabels: Record<string, string> = {
+  todo: 'К выполнению',
+  in_progress: 'В работе',
+  blocked: 'Заблокировано',
+  done: 'Готово',
+}
+
+function formatAgentMeta(meta?: Run['agentMeta']): string | null {
+  if (!meta) return null
+  const parts = ['Цитаты проверены по расшифровке']
+  if (meta.chunks > 1) parts.push(`фрагментов: ${meta.chunks}`)
+  if (meta.repairs > 0) parts.push(`автоисправлений: ${meta.repairs}`)
+  if (meta.relatedMatches > 0) parts.push(`похожих на доске: ${meta.relatedMatches}`)
+  return parts.join(' · ')
+}
+
 function question(fields: Fields) {
   if (!fields.title.trim()) return 'Как сформулировать поручение?'
   if (!fields.assignee && !fields.dueDate) return 'Кто возьмёт это поручение и к какому сроку?'
@@ -233,6 +252,8 @@ function Row({
   save,
   select,
   openSource,
+  openRelatedTask,
+  relatedTaskHref,
 }: {
   action: Action
   draft?: Partial<Fields>
@@ -246,6 +267,8 @@ function Row({
   save: () => void
   select: () => void
   openSource?: () => void
+  openRelatedTask?: () => void
+  relatedTaskHref?: string
 }) {
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
@@ -290,6 +313,36 @@ function Row({
         </span>
       </header>
       {missing && <p className="protocol-question">{missing}</p>}
+      {!published && missing && action.clarificationHint && (
+        <ClarificationHint className="protocol-clarification-hint">{action.clarificationHint}</ClarificationHint>
+      )}
+      {!published && action.relatedTask && (
+        <RelatedTaskBanner className="protocol-related-task" role="note">
+          <div>
+            <p>
+              Возможный дубль на доске: <strong>{action.relatedTask.title}</strong>
+            </p>
+            <p className="protocol-related-meta">
+              {[
+                taskStatusLabels[action.relatedTask.status] || action.relatedTask.status,
+                action.relatedTask.assignee,
+                action.relatedTask.dueDate ? formatMeetingDate(action.relatedTask.dueDate) : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          </div>
+          {openRelatedTask ? (
+            <Button type="button" variant="ghost" onClick={openRelatedTask}>
+              Открыть задачу ↗
+            </Button>
+          ) : relatedTaskHref ? (
+            <Button as="a" variant="ghost" href={relatedTaskHref}>
+              Открыть задачу ↗
+            </Button>
+          ) : null}
+        </RelatedTaskBanner>
+      )}
       {conflict && dirty && (
         <p className="protocol-conflict">
           Сейчас на сервере: {action.title} · {action.assignee || 'без исполнителя'} ·{' '}
@@ -763,6 +816,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
         run.mode === 'live' ? 'Авторазбор' : 'По репликам',
       ].filter(Boolean)
     : []
+  const agentSummary = run?.mode === 'live' ? formatAgentMeta(run.agentMeta) : null
 
   return (
     <ProtocolSurface
@@ -821,6 +875,9 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
             <HeroBody>
               <h2>{run.meetingTitle || 'Встреча без названия'}</h2>
               <HeroMeta className="protocol-meta">{heroSubtitleParts.join(' · ')}</HeroMeta>
+              {agentSummary && (
+                <HeroAgentMeta className="protocol-agent-meta">{agentSummary}</HeroAgentMeta>
+              )}
             </HeroBody>
             <HeroWave />
           </HeroBanner>
@@ -1070,6 +1127,19 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                           context.navigate!(
                             `/sources/${encodeURIComponent(run.meetingId)}/segments/${encodeURIComponent(action.segmentId)}`,
                           )
+                      : undefined
+                  }
+                  openRelatedTask={
+                    context?.navigate && action.relatedTask
+                      ? () =>
+                          context.navigate!(
+                            `/board/tasks/${encodeURIComponent(action.relatedTask!.id)}`,
+                          )
+                      : undefined
+                  }
+                  relatedTaskHref={
+                    action.relatedTask
+                      ? `${board.replace(/\/$/, '')}/tasks/${encodeURIComponent(action.relatedTask.id)}`
                       : undefined
                   }
                   select={() =>
