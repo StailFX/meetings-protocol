@@ -3,7 +3,7 @@ import {
   Checkbox,
   Combobox,
   DatePicker,
-  Dialog,
+  ConfirmDialog,
   Disclosure,
   Select,
   TagInput,
@@ -328,7 +328,7 @@ function Row({
           <Select
             className="protocol-title"
             label="Аккаунт в команде"
-            disabled={disabled}
+            disabled={disabled || published}
             value={linked && linked.role !== 'viewer' ? linked.id : ''}
             hint={linked && linked.role !== 'viewer' ? 'Поручение получит этот участник.' : 'Без привязки исполнитель не сможет принять поручение.'}
             options={accounts.filter(m => m.role !== 'viewer').map(m => ({
@@ -771,22 +771,14 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       className={`replica-protocol${context?.embedded ? ' rp-embedded' : ''}`}
       aria-label="Протокол встречи"
     >
-      <Dialog
+      <ConfirmDialog
         open={confirmDiscard}
-        role="alertdialog"
         title="Открыть новую встречу?"
         description="Несохранённые правки будут потеряны."
         onClose={() => setConfirmDiscard(false)}
-        footer={
-          <>
-            <Button data-autofocus variant="secondary" onClick={() => setConfirmDiscard(false)}>
-              Отмена
-            </Button>
-            <Button variant="danger" disabled={busy} onClick={startNewMeeting}>
-              Открыть без сохранения
-            </Button>
-          </>
-        }
+        confirmLabel="Открыть без сохранения"
+        disabled={busy}
+        onConfirm={startNewMeeting}
       />
       <ProtocolPage $embedded={Boolean(context?.embedded)} className="protocol-page" ref={area}>
         <header className="protocol-intro protocol-page-head">

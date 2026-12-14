@@ -139,20 +139,7 @@ export const protocolGlobalStyles = css`
   .replica-protocol .protocol-fields > * {
     min-width: 0;
   }
-  .replica-protocol fieldset.protocol-fields [role='combobox'] > [id$='-value'] {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .replica-protocol [role='dialog'] {
-    max-width: calc(100vw - 24px);
-  }
-  @media (max-width: 480px) {
-    .replica-protocol [role='dialog'][data-placement] {
-      left: 50%;
-      translate: -50% 0;
-    }
-  }
-  @media (min-width: 701px) {
+  @media (min-width: 901px) and (min-height: 741px) {
     .replica-protocol article [role='dialog'][data-placement] {
       left: auto;
       right: 0;
@@ -457,13 +444,6 @@ export const protocolGlobalStyles = css`
     }
   }
   @media (max-width: 700px) {
-    .replica-protocol .protocol-start input[enterkeyhint='enter'] {
-      min-height: 44px;
-    }
-    .replica-protocol .protocol-fields :is(input, textarea),
-    .replica-protocol .protocol-start :is(input, textarea) {
-      font-size: 16px;
-    }
     .replica-protocol .protocol-guide,
     .replica-protocol .protocol-sidebar {
       gap: 16px;
