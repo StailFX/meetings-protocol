@@ -964,3 +964,111 @@ test('falls back when stream body is missing and replays mid-stream pending rece
   expect(replayCalls.map((c) => c.path)).toEqual(['/api/runs/stream', '/api/runs'])
   expect(replayCalls[1].body).toEqual(replayCalls[0].body)
 })
+
+test('normalizes rejected res.text() on /api/runs/stream into a safe Russian ApiError without leaking raw browser errors', async () => {
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/runs/stream') {
+      return {
+        ok: false,
+        status: 502,
+        headers: { get: () => 'application/json' },
+        text: async () => {
+          throw new TypeError('Failed to read upstream body stream at http://internal.host')
+        },
+      }
+    }
+    throw Error(path)
+  })
+
+  const first = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Проверка чтения тела' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  const networkAlert = await screen.findByRole('alert')
+  expect(networkAlert.textContent).toBe('Нет связи с сервером. Проверьте подключение и повторите.')
+  expect(networkAlert.textContent).not.toMatch(/TypeError|internal\.host|Failed to read/)
+  first.unmount()
+
+  localStorage.clear()
+  sessionStorage.clear()
+  history.replaceState(null, '', '/')
+  fetch.mockReset()
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/runs/stream') {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => {
+          throw new DOMException('The user aborted a request.', 'AbortError')
+        },
+      }
+    }
+    throw Error(path)
+  })
+
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Проверка отмены тела' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  const abortAlert = await screen.findByRole('alert')
+  expect(abortAlert.textContent).toBe('Запрос отменён.')
+  expect(abortAlert.textContent).not.toMatch(/AbortError|aborted a request/)
+})
+
+test('uses TextDecoder branch when available and flushes trailing decoder state on EOF', async () => {
+  const { TextDecoder: NodeTextDecoder } = require('node:util')
+  const { ReadableStream } = require('node:stream/web')
+  const previousTextDecoder = global.TextDecoder
+  global.TextDecoder = NodeTextDecoder
+  const decodeSpy = jest.spyOn(NodeTextDecoder.prototype, 'decode')
+  try {
+    const encoder = new TextEncoder()
+    const liveRun = {
+      ...base,
+      mode: 'live',
+      meetingTitle: 'Проверка TextDecoder',
+    }
+    const splitCyrillicComment = encoder.encode(': тест кириллицы\n\n')
+    const splitPoint = 4
+    const finalFrameWithoutTrailingNewlines = encoder.encode(`event: complete\ndata: ${JSON.stringify(liveRun)}`)
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(splitCyrillicComment.slice(0, splitPoint))
+        controller.enqueue(splitCyrillicComment.slice(splitPoint))
+        controller.enqueue(finalFrameWithoutTrailingNewlines)
+        controller.close()
+      },
+    })
+
+    fetch.mockImplementation(async (path) => {
+      if (path === '/api/runs/stream') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+          body: stream,
+        }
+      }
+      throw Error(path)
+    })
+
+    render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+    fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+    fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+    fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+    await screen.findByRole('heading', { name: 'Проверка TextDecoder' })
+    expect(decodeSpy.mock.calls.some((args) => args.length === 2 && args[1]?.stream === true)).toBe(true)
+    expect(decodeSpy.mock.calls.some((args) => args.length === 0)).toBe(true)
+  } finally {
+    decodeSpy.mockRestore()
+    if (previousTextDecoder === undefined) delete global.TextDecoder
+    else global.TextDecoder = previousTextDecoder
+  }
+})

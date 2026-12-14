@@ -172,10 +172,8 @@ export async function api<T>(path: string, body?: object, onUnauthorized?: () =>
 function createUtf8ChunkDecoder() {
   if (typeof TextDecoder !== 'undefined') {
     const decoder = new TextDecoder('utf-8')
-    return (chunk: Uint8Array | undefined, flush: boolean) => {
-      const part = chunk ? decoder.decode(chunk, { stream: !flush }) : ''
-      return flush && chunk ? part + decoder.decode() : part
-    }
+    return (chunk: Uint8Array | undefined, flush: boolean) =>
+      chunk ? decoder.decode(chunk, { stream: !flush }) : flush ? decoder.decode() : ''
   }
   const pending: number[] = []
   return (chunk: Uint8Array | undefined, flush: boolean) => {
@@ -204,9 +202,28 @@ function createUtf8ChunkDecoder() {
   }
 }
 
-async function parseJsonResponseSafe(res: Response): Promise<{ empty: boolean; json?: unknown; invalid?: boolean }> {
+async function parseJsonResponseSafe(
+  res: Response,
+  isTimedOut?: () => boolean,
+): Promise<{ empty: boolean; json?: unknown; invalid?: boolean }> {
   if (typeof res.text !== 'function') return { empty: true }
-  const text = await res.text()
+  let text: string
+  try {
+    text = await res.text()
+  } catch (err) {
+    if (isTimedOut?.()) throw new ApiError({ kind: 'timeout', cause: err, debug: 'response body timeout' })
+    if (err instanceof ApiError) throw err
+    const mapped = toApiError(err)
+    if (mapped.kind === 'timeout' || mapped.kind === 'aborted' || mapped.kind === 'network') {
+      throw mapped
+    }
+    throw new ApiError({
+      kind: res.ok ? 'bad_response' : 'server',
+      status: res.status,
+      cause: err,
+      debug: `response body read failed (HTTP ${res.status})`,
+    })
+  }
   if (!text) return { empty: true }
   try {
     return { empty: false, json: JSON.parse(text) }
@@ -468,7 +485,7 @@ export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
       }
 
       if (!res.ok) {
-        const parsed = await parseJsonResponseSafe(res)
+        const parsed = await parseJsonResponseSafe(res, () => timedOut)
         const err = errorFromResponse(res.status, parsed.json, res.headers?.get?.('retry-after'))
         if (err.kind === 'unauthorized') onUnauthorized?.()
         throw err
@@ -489,7 +506,7 @@ export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
       }
 
       if (!contentType.includes('text/event-stream')) {
-        const parsed = await parseJsonResponseSafe(res)
+        const parsed = await parseJsonResponseSafe(res, () => timedOut)
         if (!parsed.empty && !parsed.invalid && parsed.json != null) {
           return completeCommand(command, parsed.json as T)
         }
