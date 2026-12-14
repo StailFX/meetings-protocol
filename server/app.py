@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, transcription
+from . import assistants, auth, transcription
 from . import imported_meetings as imports
 from .auth import CONTRIBUTORS, WRITERS, Member, current_member, require_role
 from .store import FlowError, Store, phase, uid
@@ -172,6 +172,39 @@ class AgendaSave(Revision):
                     raise ValueError("Один и тот же источник нельзя добавить в повестку дважды.")
                 seen.add(key)
         return items
+
+
+class DigestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    meetingId: Name | None = None
+    asOfDate: str
+    mode: Literal["live", "manual"] = "live"
+
+    @field_validator("meetingId", mode="before")
+    @classmethod
+    def normalize_meeting_id(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("asOfDate")
+    @classmethod
+    def validate_as_of_date(cls, value):
+        return iso_date(value)
+
+
+class AgendaSuggestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    budgetMinutes: int = Field(strict=True, ge=5, le=480)
+    date: str
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+    mode: Literal["live", "manual"] = "live"
+    excludeRefs: list[AgendaRef] = Field(default_factory=list, max_length=200)
+
+    @field_validator("date")
+    @classmethod
+    def validate_suggest_date(cls, value):
+        return iso_date(value)
 
 
 def iso_date(value):
@@ -472,10 +505,10 @@ def _cors_origins():
     return origins
 
 
-def _positive_limit(name):
+def _positive_limit(name, default=0):
     raw = os.environ.get(name, "").strip()
     if not raw:
-        return 0
+        return default
     try:
         limit = int(raw)
     except ValueError:
@@ -504,6 +537,12 @@ def create_app(path=None):
     max_live_runs_per_hour = _positive_limit("REPLICA_MAX_LIVE_RUNS_PER_HOUR")
     live_run_times = {}
     live_run_lock = threading.Lock()
+    max_assistant_runs_per_hour = _positive_limit(
+        "REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR", default=30
+    )
+    assistant_run_times = {}
+    assistant_run_lock = threading.Lock()
+    assistant_slot_seq = 0
 
     def check_live_quota(team):
         """Reserve one live run for the team; returns a slot to refund on failure."""
@@ -533,6 +572,67 @@ def create_app(path=None):
             times = live_run_times.get(team, [])
             if slot in times:
                 times.remove(slot)
+
+    def check_assistant_quota(team):
+        """Reserve one assistant run slot; returns (slot, exhausted)."""
+        nonlocal assistant_slot_seq
+        if max_assistant_runs_per_hour <= 0:
+            return None, False
+        now = time.monotonic()
+        cutoff = now - 3600.0
+        with assistant_run_lock:
+            entries = [
+                item for item in assistant_run_times.get(team, []) if item[0] > cutoff
+            ]
+            if len(entries) >= max_assistant_runs_per_hour:
+                assistant_run_times[team] = entries
+                return None, True
+            assistant_slot_seq += 1
+            slot = (now, assistant_slot_seq)
+            entries.append(slot)
+            assistant_run_times[team] = entries
+            return slot, False
+
+    def refund_assistant_quota(team, slot):
+        if slot is None:
+            return
+        with assistant_run_lock:
+            entries = assistant_run_times.get(team, [])
+            if slot in entries:
+                entries.remove(slot)
+
+    def run_with_assistant_quota(team, mode, quota_reason, invoke):
+        if mode != "live":
+            return invoke(fallback_reason=None)
+        slot, exhausted = check_assistant_quota(team)
+        if exhausted:
+            return invoke(fallback_reason=quota_reason)
+        try:
+            result = invoke(fallback_reason=None)
+        except Exception:
+            refund_assistant_quota(team, slot)
+            raise
+        if (
+            result.get("mode") != "live"
+            or result.get("agentMeta", {}).get("attempts", 0) == 0
+        ):
+            refund_assistant_quota(team, slot)
+        return result
+
+    def meeting_titles(user):
+        titles = {}
+        for run in store.list_runs(user):
+            mid = run.get("meetingId")
+            if mid and mid not in titles:
+                titles[mid] = (
+                    run.get("meetingTitle")
+                    or f"Встреча {run.get('meetingDate', '')}".strip()
+                )
+        for meeting in imports.list_meetings(store, user):
+            mid = meeting.get("id")
+            if mid and meeting.get("title"):
+                titles[mid] = meeting["title"]
+        return titles
 
     def flag(name):
         return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
@@ -941,9 +1041,52 @@ def create_app(path=None):
     def update_question(question_id: str, command: QuestionUpdate, member: Member = contributors):
         return store.update_question(member.owner, question_id, command.model_dump())
 
+    @app.post("/api/followup/digest")
+    def followup_digest(command: DigestRequest, member: Member = readers):
+        tasks_list = store.list_items(member.owner, "tasks")
+        questions_list = store.list_items(member.owner, "questions")
+        titles = meeting_titles(member.owner)
+        return run_with_assistant_quota(
+            member.owner,
+            command.mode,
+            "Превышен часовой лимит ИИ-помощника — сводка собрана по данным команды.",
+            lambda fallback_reason: assistants.generate_digest(
+                tasks_list,
+                questions_list,
+                titles,
+                meeting_id=command.meetingId,
+                as_of_date=command.asOfDate,
+                mode=command.mode,
+                fallback_reason=fallback_reason,
+            ),
+        )
+
     @app.get("/api/agendas")
     def list_agendas(member: Member = readers):
         return {"agendas": store.list_items(member.owner, "agendas")}
+
+    @app.post("/api/agendas/suggest")
+    def suggest_agenda_endpoint(command: AgendaSuggestRequest, member: Member = writers):
+        tasks_list = store.list_items(member.owner, "tasks")
+        questions_list = store.list_items(member.owner, "questions")
+        titles = meeting_titles(member.owner)
+        exclude_refs = [ref.model_dump() for ref in command.excludeRefs]
+        return run_with_assistant_quota(
+            member.owner,
+            command.mode,
+            "Превышен часовой лимит ИИ-помощника — черновик повестки собран по приоритетам команды.",
+            lambda fallback_reason: assistants.suggest_agenda(
+                tasks_list,
+                questions_list,
+                titles,
+                budget_minutes=command.budgetMinutes,
+                meeting_date=command.date,
+                title=command.title,
+                mode=command.mode,
+                exclude_refs=exclude_refs,
+                fallback_reason=fallback_reason,
+            ),
+        )
 
     @app.get("/api/agendas/{agenda_id}")
     def get_agenda(agenda_id: str, member: Member = readers):
