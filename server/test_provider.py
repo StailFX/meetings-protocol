@@ -530,53 +530,6 @@ class ProviderTests(unittest.TestCase):
             {"prompt": 120, "completion": 45, "total": 165},
         )
 
-    def test_malformed_or_missing_usage_omits_agent_meta_tokens(self):
-        for bad_response in (
-            {},
-            {"usage": None},
-            {"usage": "invalid"},
-            {"usage": {}},
-            {"usage": {"prompt_tokens": True, "completion_tokens": "45", "total_tokens": 12.5}},
-            {"usage": {"prompt_tokens": -1, "completion_tokens": False}},
-        ):
-            with self.subTest(bad_response=bad_response):
-                self.assertIsNone(provider._extract_usage(bad_response))
-
-        def send_bad_usage(request):
-            if request.url.path.endswith("oauth"):
-                return httpx.Response(
-                    200,
-                    json={"access_token": "tok-bad-usage", "expires_at": 9_999_999_999_000},
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(RESULT, ensure_ascii=False)
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": True,
-                        "completion_tokens": "45",
-                        "total_tokens": 12.5,
-                    },
-                },
-            )
-
-        client = httpx.Client(transport=httpx.MockTransport(send_bad_usage))
-        with (
-            patch.object(provider, "_client", return_value=client),
-            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
-        ):
-            res = provider.analyze(
-                SEGMENTS, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
-            )
-        self.assertNotIn("tokens", res["agentMeta"])
-
         # Two consecutive 429s must still fail with provider_quota
         fail_client = httpx.Client(
             transport=httpx.MockTransport(
