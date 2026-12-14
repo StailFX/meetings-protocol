@@ -1,13 +1,17 @@
 """Server-only GigaChat LangGraph agent and deterministic source verification."""
 
+import contextlib
 import contextvars
 import json
 import os
+import random
 import re
 import ssl
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from typing import Annotated, TypedDict
 from zoneinfo import ZoneInfo
@@ -21,12 +25,65 @@ CHUNK_OVERLAP = 3
 CHUNK_MAX_CHARS = 14_000
 MAX_REPAIRS = 1
 TOKEN_MARGIN_SECONDS = 60.0
+_RETRY_429_DELAY: tuple[float, float] | float = (1.2, 2.0)
 
 _TOKEN_LOCK = threading.Lock()
+_OAUTH_LOCK = threading.Lock()
 _TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_SLOT_LOCK = threading.Lock()
+_SLOT_LIMIT: int | None = None
+_SLOT_SEMAPHORE: threading.BoundedSemaphore | None = None
 _ACTIVE_CLIENT: contextvars.ContextVar[httpx.Client | None] = contextvars.ContextVar(
     "gigachat_active_client", default=None
 )
+_ON_PROGRESS: contextvars.ContextVar[Callable[[dict], None] | None] = (
+    contextvars.ContextVar("gigachat_on_progress", default=None)
+)
+
+
+def gigachat_max_concurrency() -> int:
+    """Resolve GigaChat concurrent completion limit from env override or API tier."""
+    raw = os.environ.get("GIGACHAT_MAX_CONCURRENCY", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if 1 <= value <= 10:
+            return value
+        if value > 10:
+            return 10
+    scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
+    if scope in ("GIGACHAT_API_B2B", "GIGACHAT_API_CORP"):
+        return 3
+    return 1
+
+
+def _get_slot_semaphore() -> threading.BoundedSemaphore:
+    global _SLOT_LIMIT, _SLOT_SEMAPHORE
+    limit = gigachat_max_concurrency()
+    with _SLOT_LOCK:
+        if _SLOT_SEMAPHORE is None or _SLOT_LIMIT != limit:
+            _SLOT_SEMAPHORE = threading.BoundedSemaphore(limit)
+            _SLOT_LIMIT = limit
+        return _SLOT_SEMAPHORE
+
+
+@contextlib.contextmanager
+def gigachat_slot():
+    """Acquire a shared process-wide GigaChat completion slot."""
+    sem = _get_slot_semaphore()
+    sem.acquire()
+    try:
+        yield
+    finally:
+        sem.release()
+
+
+def _emit_progress(event: dict):
+    callback = _ON_PROGRESS.get()
+    if callback is not None:
+        callback(event)
 
 
 def clear_token_cache():
@@ -96,7 +153,10 @@ def _client():
     if bundle := os.environ.get("SBER_CA_BUNDLE"):
         context.load_verify_locations(cafile=bundle)
     return httpx.Client(
-        verify=context, timeout=httpx.Timeout(45.0, connect=8.0), follow_redirects=False
+        verify=context,
+        timeout=httpx.Timeout(45.0, connect=8.0),
+        limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+        follow_redirects=False,
     )
 
 
@@ -129,33 +189,176 @@ def _get_token(client, key, scope, force_refresh=False):
             cached = _TOKEN_CACHE.get(cache_key)
             if cached and cached[1] - now > TOKEN_MARGIN_SECONDS:
                 return cached[0], True
-    token = _post(
-        client,
-        "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
-        "OAuth",
-        headers={"Authorization": f"Basic {key}", "RqUID": str(uuid.uuid4())},
-        data={"scope": scope},
-    )
-    if (
-        not isinstance(token, dict)
-        or not isinstance(token.get("access_token"), str)
-        or not token["access_token"]
-    ):
-        raise ProviderError("GigaChat: в ответе OAuth отсутствует токен.", "provider_auth")
-    raw_exp = token.get("expires_at")
-    if isinstance(raw_exp, (int, float)) and raw_exp > 0:
-        exp_sec = raw_exp / 1000.0 if raw_exp > 1e11 else float(raw_exp)
+    with _OAUTH_LOCK:
+        now = time.time()
+        if not force_refresh:
+            with _TOKEN_LOCK:
+                cached = _TOKEN_CACHE.get(cache_key)
+                if cached and cached[1] - now > TOKEN_MARGIN_SECONDS:
+                    return cached[0], True
+        token = _post(
+            client,
+            "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+            "OAuth",
+            headers={"Authorization": f"Basic {key}", "RqUID": str(uuid.uuid4())},
+            data={"scope": scope},
+        )
+        if (
+            not isinstance(token, dict)
+            or not isinstance(token.get("access_token"), str)
+            or not token["access_token"]
+        ):
+            raise ProviderError("GigaChat: в ответе OAuth отсутствует токен.", "provider_auth")
+        raw_exp = token.get("expires_at")
+        if isinstance(raw_exp, (int, float)) and raw_exp > 0:
+            exp_sec = raw_exp / 1000.0 if raw_exp > 1e11 else float(raw_exp)
+        else:
+            exp_sec = now + 25 * 60
+        access_token = token["access_token"]
+        with _TOKEN_LOCK:
+            _TOKEN_CACHE[cache_key] = (access_token, exp_sec)
+        return access_token, False
+
+
+def _invalidate_token(key, scope, expected_token=None):
+    with _TOKEN_LOCK:
+        if expected_token is None:
+            _TOKEN_CACHE.pop((key, scope), None)
+        else:
+            cached = _TOKEN_CACHE.get((key, scope))
+            if cached and cached[0] == expected_token:
+                _TOKEN_CACHE.pop((key, scope), None)
+
+
+def _int_token(value) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _extract_usage(response: dict) -> dict[str, int] | None:
+    """Extract prompt/completion/total token counts from a GigaChat response."""
+    if not isinstance(response, dict):
+        return None
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt = _int_token(usage.get("prompt_tokens"))
+    completion = _int_token(usage.get("completion_tokens"))
+    total = _int_token(usage.get("total_tokens"))
+    if prompt is None and completion is None and total is None:
+        return None
+    return {
+        "prompt": prompt or 0,
+        "completion": completion or 0,
+        "total": total if total is not None else (prompt or 0) + (completion or 0),
+    }
+
+
+def _merge_usage(
+    acc: dict[str, int] | None, usage: dict[str, int] | None
+) -> dict[str, int] | None:
+    if usage is None:
+        return acc
+    if acc is None:
+        return {
+            "prompt": usage["prompt"],
+            "completion": usage["completion"],
+            "total": usage["total"],
+        }
+    return {
+        "prompt": acc["prompt"] + usage["prompt"],
+        "completion": acc["completion"] + usage["completion"],
+        "total": acc["total"] + usage["total"],
+    }
+
+
+def _sleep_429_retry():
+    delay_spec = _RETRY_429_DELAY
+    if isinstance(delay_spec, (tuple, list)):
+        low, high = float(delay_spec[0]), float(delay_spec[1])
+        delay = random.uniform(min(low, high), max(low, high))
     else:
-        exp_sec = now + 25 * 60
-    access_token = token["access_token"]
-    with _TOKEN_LOCK:
-        _TOKEN_CACHE[cache_key] = (access_token, exp_sec)
-    return access_token, False
+        delay = float(delay_spec)
+    if delay > 0:
+        time.sleep(delay)
 
 
-def _invalidate_token(key, scope):
-    with _TOKEN_LOCK:
-        _TOKEN_CACHE.pop((key, scope), None)
+def call_gigachat(
+    client,
+    messages,
+    *,
+    model=None,
+    temperature=0.1,
+    max_tokens=4096,
+) -> tuple[str, dict[str, int] | None]:
+    """Call GigaChat chat/completions with OAuth cache, 401 refresh, shared slot, and single 429 retry."""
+    key = os.environ.get("GIGACHAT_CREDENTIALS")
+    if not key:
+        raise ProviderError(
+            "Для живого разбора укажите GIGACHAT_CREDENTIALS на сервере.", "provider_auth"
+        )
+    scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
+    resolved_model = model or os.getenv("GIGACHAT_MODEL", "GigaChat-Max")
+    request_body = {
+        "model": resolved_model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+
+    def _run_with_client(active_client):
+        refreshed_auth = False
+        retried_quota = False
+        while True:
+            access_token, used_cache = _get_token(active_client, key, scope)
+            try:
+                with gigachat_slot():
+                    return _post(
+                        active_client,
+                        "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",
+                        "генерация",
+                        headers={"Authorization": "Bearer " + access_token},
+                        json=request_body,
+                    )
+            except ProviderError as err:
+                if (
+                    not refreshed_auth
+                    and err.code == "provider_auth"
+                    and used_cache
+                    and "HTTP 401" in str(err)
+                ):
+                    refreshed_auth = True
+                    _invalidate_token(key, scope, expected_token=access_token)
+                    continue
+                if not retried_quota and err.code == "provider_quota":
+                    retried_quota = True
+                    _sleep_429_retry()
+                    continue
+                raise
+
+    try:
+        target_client = client if client is not None else _ACTIVE_CLIENT.get()
+        if target_client is not None:
+            response = _run_with_client(target_client)
+        else:
+            with _client() as own_client:
+                response = _run_with_client(own_client)
+    except (OSError, ssl.SSLError):
+        raise ProviderError(
+            "Проверьте серверный сертификат доверия GigaChat.", "provider_unavailable"
+        ) from None
+
+    try:
+        choice = response["choices"][0]
+        if choice["finish_reason"] != "stop":
+            raise ProviderError("GigaChat вернул незавершённый результат.")
+        content = choice["message"]["content"]
+    except (IndexError, KeyError, TypeError):
+        raise ProviderError("GigaChat вернул неизвестный формат сообщения.") from None
+    if not isinstance(content, str):
+        raise ProviderError("GigaChat вернул неизвестный формат текста.")
+    return content, _extract_usage(response)
 
 
 def _build_chunks(segments):
@@ -200,6 +403,7 @@ class GraphState(TypedDict, total=False):
     raw: str
     total_attempts: int
     total_repairs: int
+    token_usage: dict[str, int] | None
     collected_actions: list[dict]
     collected_decisions: list[dict]
     collected_questions: list[dict]
@@ -207,8 +411,10 @@ class GraphState(TypedDict, total=False):
 
 
 def _plan_chunks(state):
+    chunks = _build_chunks(state["segments"])
+    _emit_progress({"stage": "plan", "chunks": len(chunks)})
     return {
-        "chunks": _build_chunks(state["segments"]),
+        "chunks": chunks,
         "chunk_index": 0,
         "chunk_repairs": 0,
         "repair_feedback": None,
@@ -216,26 +422,27 @@ def _plan_chunks(state):
         "validation_public_error": None,
         "total_attempts": 0,
         "total_repairs": 0,
+        "token_usage": None,
         "collected_actions": [],
         "collected_decisions": [],
         "collected_questions": [],
     }
 
 
-def _extract_chunk(state):
-    key = os.environ.get("GIGACHAT_CREDENTIALS")
-    if not key:
-        raise ProviderError(
-            "Для живого разбора укажите GIGACHAT_CREDENTIALS на сервере.", "provider_auth"
-        )
-    scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
-    model = state["model"]
-    chunk = state["chunks"][state["chunk_index"]]
+def _build_chunk_messages(
+    chunk,
+    meeting_date,
+    time_zone,
+    participants,
+    *,
+    repair_feedback=None,
+    previous_raw=None,
+):
     user_payload = json.dumps(
         {
-            "meeting_date": state["meeting_date"],
-            "time_zone": state["time_zone"],
-            "participants": state["participants"],
+            "meeting_date": meeting_date,
+            "time_zone": time_zone,
+            "participants": participants,
             "segments": chunk,
         },
         ensure_ascii=False,
@@ -244,64 +451,43 @@ def _extract_chunk(state):
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": user_payload},
     ]
-    if state.get("repair_feedback") and state.get("raw") is not None:
-        messages.append({"role": "assistant", "content": state["raw"]})
-        messages.append({"role": "user", "content": state["repair_feedback"]})
+    if repair_feedback and previous_raw is not None:
+        messages.append({"role": "assistant", "content": previous_raw})
+        messages.append({"role": "user", "content": repair_feedback})
+    temperature = 0.05 if repair_feedback else 0.1
+    return messages, temperature
 
-    request_body = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.05 if state.get("repair_feedback") else 0.1,
-        "max_tokens": 4096,
-    }
 
-    def _send(client):
-        access_token, used_cache = _get_token(client, key, scope)
-        try:
-            return _post(
-                client,
-                "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",
-                "генерация",
-                headers={"Authorization": "Bearer " + access_token},
-                json=request_body,
-            )
-        except ProviderError as err:
-            if err.code == "provider_auth" and used_cache and "HTTP 401" in str(err):
-                _invalidate_token(key, scope)
-                access_token, _ = _get_token(client, key, scope, force_refresh=True)
-                return _post(
-                    client,
-                    "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",
-                    "генерация",
-                    headers={"Authorization": "Bearer " + access_token},
-                    json=request_body,
-                )
-            raise
-
-    try:
-        shared = _ACTIVE_CLIENT.get()
-        if shared is not None:
-            response = _send(shared)
-        else:
-            with _client() as client:
-                response = _send(client)
-    except (OSError, ssl.SSLError):
-        raise ProviderError(
-            "Проверьте серверный сертификат доверия GigaChat.", "provider_unavailable"
-        ) from None
-
-    try:
-        choice = response["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ProviderError("GigaChat вернул незавершённый результат.")
-        content = choice["message"]["content"]
-    except (IndexError, KeyError, TypeError):
-        raise ProviderError("GigaChat вернул неизвестный формат сообщения.") from None
-    if not isinstance(content, str):
-        raise ProviderError("GigaChat вернул неизвестный формат текста.")
+def _extract_chunk(state):
+    chunk_index = state["chunk_index"]
+    chunk = state["chunks"][chunk_index]
+    repairs = state.get("chunk_repairs", 0)
+    _emit_progress(
+        {
+            "stage": "chunk_repair" if repairs > 0 else "chunk_start",
+            "chunk": chunk_index + 1,
+            "total": len(state["chunks"]),
+        }
+    )
+    messages, temperature = _build_chunk_messages(
+        chunk,
+        state["meeting_date"],
+        state["time_zone"],
+        state["participants"],
+        repair_feedback=state.get("repair_feedback"),
+        previous_raw=state.get("raw"),
+    )
+    content, usage = call_gigachat(
+        _ACTIVE_CLIENT.get(),
+        messages,
+        model=state["model"],
+        temperature=temperature,
+        max_tokens=4096,
+    )
     return {
         "raw": content,
         "total_attempts": state.get("total_attempts", 0) + 1,
+        "token_usage": _merge_usage(state.get("token_usage"), usage),
     }
 
 
@@ -588,26 +774,26 @@ def _build_clarification_hint(item, exact_quote, assignee, due, participants):
     return "; ".join(reasons) + "." if reasons else None
 
 
-def _validate_chunk(state):
-    content = state["raw"].strip()
+def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used):
+    content = raw.strip()
     fenced = re.fullmatch(
         r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE
     )
-    chunk = state["chunks"][state["chunk_index"]]
     sources = {s["id"]: s for s in chunk}
     valid_ids = ", ".join(sources.keys())
 
     try:
         analysis = Analysis.model_validate_json(fenced[1] if fenced else content)
     except ValidationError:
-        if state.get("chunk_repairs", 0) < MAX_REPAIRS:
-            return {
-                "validation_error": (
+        if repairs_used < MAX_REPAIRS:
+            return (
+                None,
+                (
                     "Ответ не прошёл JSON-валидацию. Верни строго один JSON-объект без текста вокруг "
                     'с ключами "actions", "decisions", "openQuestions" и полями по схеме.'
                 ),
-                "validation_public_error": "GigaChat вернул неподходящую структуру протокола.",
-            }
+                "GigaChat вернул неподходящую структуру протокола.",
+            )
         raise ProviderError(
             "GigaChat вернул неподходящую структуру протокола."
         ) from None
@@ -656,18 +842,18 @@ def _validate_chunk(state):
                 )
 
     if problems:
-        if state.get("chunk_repairs", 0) < MAX_REPAIRS:
-            return {
-                "validation_error": (
+        if repairs_used < MAX_REPAIRS:
+            return (
+                None,
+                (
                     "Исправь ошибки привязки цитат и верни только исправленный JSON:\n- "
                     + "\n- ".join(problems[:5])
                 ),
-                "validation_public_error": "Цитата предложения отсутствует в указанном сегменте.",
-            }
+                "Цитата предложения отсутствует в указанном сегменте.",
+            )
         raise ProviderError("Цитата предложения отсутствует в указанном сегменте.")
 
-    meeting_day = date.fromisoformat(state["meeting_date"])
-    participants = state["participants"]
+    meeting_day = date.fromisoformat(meeting_date)
     new_actions = []
     for item, exact_quote, source in anchored_actions:
         assignee = _supported_assignee(item, exact_quote, source, participants)
@@ -689,6 +875,33 @@ def _validate_chunk(state):
             action["clarificationHint"] = hint
         new_actions.append(action)
 
+    return (new_actions, anchored_decisions, anchored_questions), None, None
+
+
+def _validate_chunk(state):
+    chunk_index = state["chunk_index"]
+    chunk = state["chunks"][chunk_index]
+    parsed, feedback, public_error = _validate_chunk_output(
+        state["raw"],
+        chunk,
+        state["meeting_date"],
+        state["participants"],
+        state.get("chunk_repairs", 0),
+    )
+    if feedback is not None:
+        return {
+            "validation_error": feedback,
+            "validation_public_error": public_error,
+        }
+    new_actions, anchored_decisions, anchored_questions = parsed
+    _emit_progress(
+        {
+            "stage": "chunk_done",
+            "chunk": chunk_index + 1,
+            "total": len(state["chunks"]),
+            "completed": chunk_index + 1,
+        }
+    )
     return {
         "validation_error": None,
         "validation_public_error": None,
@@ -697,6 +910,144 @@ def _validate_chunk(state):
         "collected_decisions": [*state.get("collected_decisions", []), *anchored_decisions],
         "collected_questions": [*state.get("collected_questions", []), *anchored_questions],
     }
+
+
+def _run_single_chunk(chunk_index, chunk, state, client, on_progress=None):
+    total = len(state["chunks"])
+    repairs = 0
+    feedback = None
+    raw = None
+    attempts = 0
+    token_usage = None
+    while True:
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "chunk_repair" if repairs > 0 else "chunk_start",
+                    "chunk": chunk_index + 1,
+                    "total": total,
+                }
+            )
+        messages, temperature = _build_chunk_messages(
+            chunk,
+            state["meeting_date"],
+            state["time_zone"],
+            state["participants"],
+            repair_feedback=feedback,
+            previous_raw=raw,
+        )
+        content, usage = call_gigachat(
+            client,
+            messages,
+            model=state["model"],
+            temperature=temperature,
+            max_tokens=4096,
+        )
+        attempts += 1
+        token_usage = _merge_usage(token_usage, usage)
+        raw = content
+        parsed, feedback, _ = _validate_chunk_output(
+            raw, chunk, state["meeting_date"], state["participants"], repairs
+        )
+        if feedback is None:
+            new_actions, anchored_decisions, anchored_questions = parsed
+            return {
+                "actions": new_actions,
+                "decisions": anchored_decisions,
+                "questions": anchored_questions,
+                "attempts": attempts,
+                "repairs": repairs,
+                "token_usage": token_usage,
+            }
+        repairs += 1
+
+
+def _process_chunks_parallel(state):
+    chunks = state["chunks"]
+    total = len(chunks)
+    max_workers = min(gigachat_max_concurrency(), total)
+    shared_client = _ACTIVE_CLIENT.get()
+    progress_cb = _ON_PROGRESS.get()
+    progress_lock = threading.Lock()
+    completed = 0
+
+    def emit(event):
+        if progress_cb is not None:
+            with progress_lock:
+                progress_cb(event)
+
+    def run_workers(active_client):
+        def worker(idx, chunk):
+            nonlocal completed
+            res = _run_single_chunk(idx, chunk, state, active_client, emit)
+            with progress_lock:
+                completed += 1
+                if progress_cb is not None:
+                    progress_cb(
+                        {
+                            "stage": "chunk_done",
+                            "chunk": idx + 1,
+                            "total": total,
+                            "completed": completed,
+                        }
+                    )
+            return res
+
+        results = [None] * total
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_idx = {
+                executor.submit(worker, idx, chunk): idx
+                for idx, chunk in enumerate(chunks)
+            }
+            try:
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    results[idx] = fut.result()
+            except Exception:
+                for fut in future_to_idx:
+                    fut.cancel()
+                raise
+        return results
+
+    if shared_client is not None:
+        results = run_workers(shared_client)
+    else:
+        try:
+            with _client() as own_client:
+                results = run_workers(own_client)
+        except (OSError, ssl.SSLError):
+            raise ProviderError(
+                "Проверьте серверный сертификат доверия GigaChat.", "provider_unavailable"
+            ) from None
+
+    collected_actions = []
+    collected_decisions = []
+    collected_questions = []
+    total_attempts = 0
+    total_repairs = 0
+    token_usage = None
+    for res in results:
+        collected_actions.extend(res["actions"])
+        collected_decisions.extend(res["decisions"])
+        collected_questions.extend(res["questions"])
+        total_attempts += res["attempts"]
+        total_repairs += res["repairs"]
+        token_usage = _merge_usage(token_usage, res["token_usage"])
+
+    return {
+        "collected_actions": collected_actions,
+        "collected_decisions": collected_decisions,
+        "collected_questions": collected_questions,
+        "total_attempts": total_attempts,
+        "total_repairs": total_repairs,
+        "token_usage": token_usage,
+    }
+
+
+def _route_after_plan(state):
+    if len(state.get("chunks", [])) > 1 and gigachat_max_concurrency() > 1:
+        return "process_chunks_parallel"
+    return "extract_chunk"
 
 
 def _route_after_validate(state):
@@ -866,6 +1217,7 @@ def _dedupe_notes(notes):
 
 
 def _finalize(state):
+    _emit_progress({"stage": "finalize", "chunks": len(state.get("chunks", []))})
     actions = _dedupe_actions(state.get("collected_actions", []))
     decisions = _dedupe_notes(state.get("collected_decisions", []))
     open_questions = _dedupe_notes(state.get("collected_questions", []))
@@ -899,19 +1251,22 @@ def _finalize(state):
             related_matches += 1
 
     duration_ms = max(0, int((time.monotonic() - state["started_at"]) * 1000))
+    agent_meta = {
+        "model": state["model"],
+        "chunks": len(state.get("chunks", [])),
+        "attempts": state.get("total_attempts", 0),
+        "repairs": state.get("total_repairs", 0),
+        "relatedMatches": related_matches,
+        "durationMs": duration_ms,
+    }
+    if state.get("token_usage") is not None:
+        agent_meta["tokens"] = state["token_usage"]
     return {
         "result": {
             "actions": actions,
             "decisions": decisions,
             "openQuestions": open_questions,
-            "agentMeta": {
-                "model": state["model"],
-                "chunks": len(state.get("chunks", [])),
-                "attempts": state.get("total_attempts", 0),
-                "repairs": state.get("total_repairs", 0),
-                "relatedMatches": related_matches,
-                "durationMs": duration_ms,
-            },
+            "agentMeta": agent_meta,
         }
     }
 
@@ -919,6 +1274,7 @@ def _finalize(state):
 def _graph():
     graph = StateGraph(GraphState)
     graph.add_node("plan_chunks", _plan_chunks)
+    graph.add_node("process_chunks_parallel", _process_chunks_parallel)
     graph.add_node("extract_chunk", _extract_chunk)
     graph.add_node("validate_chunk", _validate_chunk)
     graph.add_node("prepare_repair", _prepare_repair)
@@ -926,7 +1282,15 @@ def _graph():
     graph.add_node("finalize", _finalize)
 
     graph.add_edge(START, "plan_chunks")
-    graph.add_edge("plan_chunks", "extract_chunk")
+    graph.add_conditional_edges(
+        "plan_chunks",
+        _route_after_plan,
+        {
+            "process_chunks_parallel": "process_chunks_parallel",
+            "extract_chunk": "extract_chunk",
+        },
+    )
+    graph.add_edge("process_chunks_parallel", "finalize")
     graph.add_edge("extract_chunk", "validate_chunk")
     graph.add_conditional_edges(
         "validate_chunk",
@@ -946,7 +1310,14 @@ def _graph():
 GRAPH = _graph()
 
 
-def analyze(segments, meeting_date, time_zone, participants, existing_tasks=None):
+def analyze(
+    segments,
+    meeting_date,
+    time_zone,
+    participants,
+    existing_tasks=None,
+    on_progress=None,
+):
     # The HTTP boundary validates the supplied local meeting date and IANA zone.
     ZoneInfo(time_zone)
     if not os.environ.get("GIGACHAT_CREDENTIALS"):
@@ -962,7 +1333,8 @@ def analyze(segments, meeting_date, time_zone, participants, existing_tasks=None
             "Проверьте серверный сертификат доверия GigaChat.", "provider_unavailable"
         ) from None
     with client:
-        token = _ACTIVE_CLIENT.set(client)
+        client_token = _ACTIVE_CLIENT.set(client)
+        progress_token = _ON_PROGRESS.set(on_progress)
         try:
             return GRAPH.invoke(
                 {
@@ -977,4 +1349,5 @@ def analyze(segments, meeting_date, time_zone, participants, existing_tasks=None
                 config={"recursion_limit": max(50, est_chunks * 8 + 10)},
             )["result"]
         finally:
-            _ACTIVE_CLIENT.reset(token)
+            _ON_PROGRESS.reset(progress_token)
+            _ACTIVE_CLIENT.reset(client_token)

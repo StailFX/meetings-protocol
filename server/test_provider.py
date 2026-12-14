@@ -1,6 +1,9 @@
 import json
 import os
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import httpx
@@ -62,6 +65,7 @@ class ProviderTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(send))
         with (
             patch.object(provider, "_client", return_value=client),
+            patch.object(provider, "_RETRY_429_DELAY", 0, create=True),
             patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
         ):
             kwargs = {"existing_tasks": existing_tasks} if existing_tasks is not None else {}
@@ -449,3 +453,333 @@ class ProviderTests(unittest.TestCase):
                     },
                 ).json()
                 self.assertNotIn("clarificationHint", resolved["actions"][1])
+
+    def test_tier_aware_concurrency_defaults_and_override(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(provider.gigachat_max_concurrency(), 1)
+        with patch.dict(os.environ, {"GIGACHAT_SCOPE": "GIGACHAT_API_PERS"}, clear=True):
+            self.assertEqual(provider.gigachat_max_concurrency(), 1)
+        with patch.dict(os.environ, {"GIGACHAT_SCOPE": "GIGACHAT_API_B2B"}, clear=True):
+            self.assertEqual(provider.gigachat_max_concurrency(), 3)
+        with patch.dict(os.environ, {"GIGACHAT_SCOPE": "GIGACHAT_API_CORP"}, clear=True):
+            self.assertEqual(provider.gigachat_max_concurrency(), 3)
+        with patch.dict(
+            os.environ,
+            {"GIGACHAT_SCOPE": "GIGACHAT_API_PERS", "GIGACHAT_MAX_CONCURRENCY": "4"},
+            clear=True,
+        ):
+            self.assertEqual(provider.gigachat_max_concurrency(), 4)
+        with patch.dict(
+            os.environ,
+            {"GIGACHAT_SCOPE": "GIGACHAT_API_B2B", "GIGACHAT_MAX_CONCURRENCY": "0"},
+            clear=True,
+        ):
+            self.assertEqual(provider.gigachat_max_concurrency(), 3)
+        with patch.dict(
+            os.environ,
+            {"GIGACHAT_SCOPE": "GIGACHAT_API_PERS", "GIGACHAT_MAX_CONCURRENCY": "invalid"},
+            clear=True,
+        ):
+            self.assertEqual(provider.gigachat_max_concurrency(), 1)
+
+    def test_429_transient_retry_and_token_usage_aggregation(self):
+        self.assertIsInstance(provider._RETRY_429_DELAY, tuple)
+        comp_calls = 0
+
+        def send(request):
+            nonlocal comp_calls
+            if request.url.path.endswith("oauth"):
+                return httpx.Response(
+                    200,
+                    json={"access_token": "tok-429", "expires_at": 9_999_999_999_000},
+                )
+            comp_calls += 1
+            if comp_calls == 1:
+                return httpx.Response(429, json={"error": "rate_limit"})
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": json.dumps(RESULT, ensure_ascii=False)},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 45,
+                        "total_tokens": 165,
+                    },
+                },
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(send))
+        with (
+            patch.object(provider, "_client", return_value=client),
+            patch.object(provider, "_RETRY_429_DELAY", 0),
+            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
+        ):
+            res = provider.analyze(
+                SEGMENTS, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
+            )
+        self.assertEqual(comp_calls, 2)
+        self.assertEqual(len(res["actions"]), 1)
+        self.assertEqual(
+            res["agentMeta"]["tokens"],
+            {"prompt": 120, "completion": 45, "total": 165},
+        )
+
+        # Two consecutive 429s must still fail with provider_quota
+        fail_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"access_token": "tok-fail", "expires_at": 9_999_999_999_000},
+                )
+                if req.url.path.endswith("oauth")
+                else httpx.Response(429, json={"error": "rate_limit"})
+            )
+        )
+        with (
+            patch.object(provider, "_client", return_value=fail_client),
+            patch.object(provider, "_RETRY_429_DELAY", 0),
+            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
+            self.assertRaises(provider.ProviderError) as ctx,
+        ):
+            provider.analyze(
+                SEGMENTS, "2026-12-09", "Europe/Moscow", ["Анна", "Олег"]
+            )
+        self.assertEqual(ctx.exception.code, "provider_quota")
+
+    def test_parallel_chunks_order_dedupe_and_progress_events(self):
+        many = [
+            {"id": f"s{i}", "text": f"Анна: Я проверю пункт {i} завтра."}
+            for i in range(1, 76)
+        ]
+        c1 = {
+            "actions": [
+                {
+                    "title": "Проверить пункт 1",
+                    "assignee": "Анна",
+                    "deadlineText": "завтра",
+                    "segmentId": "s1",
+                    "quote": "Я проверю пункт 1 завтра",
+                },
+                {
+                    "title": "Проверить пункт 60",
+                    "assignee": "Анна",
+                    "deadlineText": "завтра",
+                    "segmentId": "s60",
+                    "quote": "Я проверю пункт 60 завтра",
+                },
+            ],
+            "decisions": [],
+            "openQuestions": [],
+        }
+        c2 = {
+            "actions": [
+                {
+                    "title": "Проверить пункт 60",
+                    "assignee": "Анна",
+                    "deadlineText": "завтра",
+                    "segmentId": "s60",
+                    "quote": "Я проверю пункт 60 завтра",
+                },
+                {
+                    "title": "Проверить пункт 75",
+                    "assignee": "Анна",
+                    "deadlineText": "завтра",
+                    "segmentId": "s75",
+                    "quote": "Я проверю пункт 75 завтра",
+                },
+            ],
+            "decisions": [],
+            "openQuestions": [],
+        }
+
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        both_started = threading.Barrier(2, timeout=2.0)
+
+        def send(request):
+            nonlocal in_flight, max_in_flight
+            if request.url.path.endswith("oauth"):
+                return httpx.Response(
+                    200,
+                    json={"access_token": "tok-par", "expires_at": 9_999_999_999_000},
+                )
+            body = json.loads(request.content.decode("utf-8"))
+            user_text = body["messages"][1]["content"]
+            is_chunk_1 = '"id": "s1"' in user_text
+
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                both_started.wait()
+                if is_chunk_1:
+                    time.sleep(0.05)
+                payload = c1 if is_chunk_1 else c2
+                usage = (
+                    {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250}
+                    if is_chunk_1
+                    else {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 30,
+                        "total_tokens": 130,
+                    }
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(payload, ensure_ascii=False)
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": usage,
+                    },
+                )
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        events = []
+        client = httpx.Client(transport=httpx.MockTransport(send))
+        with (
+            patch.object(provider, "_client", return_value=client),
+            patch.dict(
+                os.environ,
+                {
+                    "GIGACHAT_CREDENTIALS": "test-key",
+                    "GIGACHAT_MAX_CONCURRENCY": "3",
+                },
+                clear=True,
+            ),
+        ):
+            res = provider.analyze(
+                many,
+                "2026-12-09",
+                "Europe/Moscow",
+                ["Анна", "Олег"],
+                on_progress=events.append,
+            )
+
+        self.assertGreaterEqual(max_in_flight, 2)
+        self.assertEqual([a["segmentId"] for a in res["actions"]], ["s1", "s60", "s75"])
+        self.assertEqual(res["agentMeta"]["chunks"], 2)
+        self.assertEqual(res["agentMeta"]["attempts"], 2)
+        self.assertEqual(
+            res["agentMeta"]["tokens"],
+            {"prompt": 300, "completion": 80, "total": 380},
+        )
+        self.assertEqual(events[0], {"stage": "plan", "chunks": 2})
+        self.assertEqual(events[-1], {"stage": "finalize", "chunks": 2})
+        starts = [e for e in events if e["stage"] == "chunk_start"]
+        self.assertEqual(
+            sorted(starts, key=lambda e: e["chunk"]),
+            [
+                {"stage": "chunk_start", "chunk": 1, "total": 2},
+                {"stage": "chunk_start", "chunk": 2, "total": 2},
+            ],
+        )
+        dones = [e for e in events if e["stage"] == "chunk_done"]
+        self.assertEqual(len(dones), 2)
+        self.assertEqual([d["completed"] for d in dones], [1, 2])
+        self.assertEqual(dones[0]["chunk"], 2)
+        self.assertEqual(dones[1]["chunk"], 1)
+
+    def test_shared_gigachat_slot_serializes_pers_tier_and_emits_repair_progress(self):
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+
+        def enter_slot():
+            nonlocal in_flight, max_in_flight
+            with provider.gigachat_slot():
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.03)
+                with lock:
+                    in_flight -= 1
+
+        with patch.dict(
+            os.environ,
+            {"GIGACHAT_SCOPE": "GIGACHAT_API_PERS"},
+            clear=True,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(enter_slot)
+                f2 = pool.submit(enter_slot)
+                f1.result()
+                f2.result()
+        self.assertEqual(max_in_flight, 1)
+
+        # Also verify chunk_repair progress event and token sum across repair attempts
+        bad_first = dict(RESULT, actions=[dict(ACTION, quote="несуществующая цитата")])
+        responses = [
+            (
+                bad_first,
+                {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            ),
+            (
+                RESULT,
+                {"prompt_tokens": 70, "completion_tokens": 25, "total_tokens": 95},
+            ),
+        ]
+
+        def send_repair(request):
+            if request.url.path.endswith("oauth"):
+                return httpx.Response(
+                    200,
+                    json={"access_token": "tok-rep", "expires_at": 9_999_999_999_000},
+                )
+            payload, usage = responses.pop(0)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(payload, ensure_ascii=False)
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": usage,
+                },
+            )
+
+        events = []
+        client = httpx.Client(transport=httpx.MockTransport(send_repair))
+        with (
+            patch.object(provider, "_client", return_value=client),
+            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "test-key"}, clear=True),
+        ):
+            res = provider.analyze(
+                SEGMENTS,
+                "2026-12-09",
+                "Europe/Moscow",
+                ["Анна", "Олег"],
+                on_progress=events.append,
+            )
+
+        self.assertEqual(
+            events,
+            [
+                {"stage": "plan", "chunks": 1},
+                {"stage": "chunk_start", "chunk": 1, "total": 1},
+                {"stage": "chunk_repair", "chunk": 1, "total": 1},
+                {"stage": "chunk_done", "chunk": 1, "total": 1, "completed": 1},
+                {"stage": "finalize", "chunks": 1},
+            ],
+        )
+        self.assertEqual(
+            res["agentMeta"]["tokens"],
+            {"prompt": 120, "completion": 45, "total": 165},
+        )
