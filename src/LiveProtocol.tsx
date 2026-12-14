@@ -5,6 +5,7 @@ import {
   DatePicker,
   ConfirmDialog,
   Disclosure,
+  ProgressBar,
   Select,
   TagInput,
   TextArea,
@@ -14,7 +15,7 @@ import {
 import { useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
 import { activeRunKey, api, ApiError, listTeamAccounts, type TeamAccount, protocolCommands, setApiBaseUrl } from './protocolApi'
-import type { Action, Fields, Run } from './protocolApi'
+import type { Action, Fields, Run, RunProgressEvent } from './protocolApi'
 import {
   apiModeToProvider,
   clearFeedback,
@@ -52,6 +53,7 @@ import {
   HeroWave,
   NoticeBanner,
   PanelCard,
+  ProgressBox,
   ProtocolLayout,
   ProtocolPage,
   ProtocolSkeleton,
@@ -227,6 +229,63 @@ function formatAgentMeta(meta?: Run['agentMeta']): string | null {
   if (meta.repairs > 0) parts.push(`автоисправлений: ${meta.repairs}`)
   if (meta.relatedMatches > 0) parts.push(`похожих на доске: ${meta.relatedMatches}`)
   return parts.join(' · ')
+}
+
+function describeRunProgress(progress: { event: RunProgressEvent; completed: number } | null): {
+  label: string
+  value?: number
+} {
+  if (!progress) {
+    return { label: 'Готовим разбор расшифровки…' }
+  }
+  const { event, completed } = progress
+  const chunkPercent = (total: number, done: number) =>
+    Math.min(85, Math.max(20, Math.round(20 + (65 * done) / Math.max(1, total))))
+
+  switch (event.stage) {
+    case 'plan':
+      return {
+        label:
+          event.chunks > 1
+            ? `Подготовлено фрагментов: ${event.chunks}…`
+            : 'Готовим расшифровку к разбору…',
+        value: 15,
+      }
+    case 'chunk_start':
+      return {
+        label:
+          event.total > 1
+            ? `Разбираем фрагмент ${event.chunk} из ${event.total}…`
+            : 'Ищем поручения, решения и вопросы…',
+        value: chunkPercent(event.total, completed),
+      }
+    case 'chunk_repair':
+      return {
+        label:
+          event.total > 1
+            ? `Уточняем привязку цитат (фрагмент ${event.chunk} из ${event.total})…`
+            : 'Уточняем привязку цитат…',
+        value: Math.max(25, chunkPercent(event.total, completed)),
+      }
+    case 'chunk_done':
+      return {
+        label:
+          event.total > 1
+            ? `Готово фрагментов: ${event.completed} из ${event.total}…`
+            : 'Разбор фрагмента завершён…',
+        value: chunkPercent(event.total, event.completed),
+      }
+    case 'finalize':
+      return {
+        label: 'Сверяем поручения с доской команды…',
+        value: 90,
+      }
+    case 'manual':
+      return {
+        label: 'Разбираем реплики…',
+        value: 50,
+      }
+  }
 }
 
 function question(fields: Fields) {
@@ -435,7 +494,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const onUnauthorized = authenticated
     ? (context?.onUnauthorized ?? (() => window.dispatchEvent(new CustomEvent('replica:unauthorized'))))
     : undefined
-  const { pendingCommand, rejectedInput, replay, mutate } = protocolCommands(
+  const { pendingCommand, rejectedInput, replay, mutate, mutateStream } = protocolCommands(
     onUnauthorized,
     JSON.stringify([context?.auth?.team?.id, context?.auth?.user?.id]),
   )
@@ -453,6 +512,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const effectiveMode: 'live' | 'manual' = isAiParseEnabled ? providerToApiMode(provider) : 'manual'
 
   const [waiting, setWaiting] = useState(false)
+  const [liveProgress, setLiveProgress] = useState<{ event: RunProgressEvent; completed: number } | null>(null)
   const [params] = useState(() => startParams(context?.route))
   const [run, setRun] = useState<Run | null>(null)
   const rosterKey = authenticated && canEdit && context?.auth?.user?.id && run?.actions.some(a => !a.taskId)
@@ -671,6 +731,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       }
     } finally {
       locked.current = false
+      setLiveProgress(null)
       dispatch(setBusy(false))
     }
   }
@@ -687,7 +748,16 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
         timeZone: zone,
       }
       if (meetingTitle.trim()) payload.meetingTitle = meetingTitle.trim()
-      const value = await mutate<Run>('/runs', payload)
+      setLiveProgress(null)
+      const value =
+        effectiveMode === 'live'
+          ? await mutateStream<Run>('/runs', payload, (event) => {
+              setLiveProgress((previous) => ({
+                event,
+                completed: event.stage === 'chunk_done' ? event.completed : (previous?.completed ?? 0),
+              }))
+            })
+          : await mutate<Run>('/runs', payload)
       remember(value.runId, context?.embedded)
       setRun(value)
       dispatch(setSelectedRunId(value.runId))
@@ -817,6 +887,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       ].filter(Boolean)
     : []
   const agentSummary = run?.mode === 'live' ? formatAgentMeta(run.agentMeta) : null
+  const progressDisplay = describeRunProgress(liveProgress)
 
   return (
     <ProtocolSurface
@@ -1024,6 +1095,15 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                     Авторазбор отключён в настройках стенда — используется разбор по репликам.
                   </FlagNoticeBanner>
                 )}
+                {busy && effectiveMode === 'live' && (
+                  <ProgressBox className="protocol-progress" aria-live="polite">
+                    <ProgressBar
+                      label={progressDisplay.label}
+                      value={progressDisplay.value}
+                      tone="pine"
+                    />
+                  </ProgressBox>
+                )}
                 <div className="protocol-start-actions">
                   <Button
                     type="submit"
@@ -1036,11 +1116,13 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   </Button>
                   <span id="protocol-start-hint" role="status">
                     {busy
-                      ? waiting
-                        ? 'Ждём черновик от сервиса…'
-                        : effectiveMode === 'live'
-                          ? 'GigaChat ищет поручения…'
-                          : 'Разбираем реплики…'
+                      ? liveProgress
+                        ? ''
+                        : waiting
+                          ? 'Ждём черновик от сервиса…'
+                          : effectiveMode === 'live'
+                            ? 'GigaChat ищет поручения…'
+                            : 'Разбираем реплики…'
                       : missing}
                   </span>
                 </div>

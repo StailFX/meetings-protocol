@@ -708,3 +708,259 @@ test('renders agent verification metadata, clarificationHint, and relatedTask ju
   fireEvent.click(card.getByRole('button', { name: 'Открыть задачу ↗' }))
   expect(navigate).toHaveBeenCalledWith('/board/tasks/task-dup-42')
 })
+
+function sseStreamResponse(chunks) {
+  const { ReadableStream } = require('node:stream/web')
+  const encoder = new TextEncoder()
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
+      }
+      controller.close()
+    },
+  })
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+    body,
+  }
+}
+
+test('streams live progress events from /api/runs/stream and renders progress steps before opening the run', async () => {
+  const { ReadableStream } = require('node:stream/web')
+  const encoder = new TextEncoder()
+  let streamController
+  const stream = new ReadableStream({
+    start(controller) {
+      streamController = controller
+    },
+  })
+  const liveRun = {
+    ...base,
+    mode: 'live',
+    meetingTitle: 'Разбор стрима',
+    agentMeta: {
+      model: 'GigaChat-Max',
+      chunks: 2,
+      attempts: 3,
+      repairs: 1,
+      relatedMatches: 0,
+      tokens: { prompt: 120, completion: 45, total: 165 },
+    },
+  }
+  const streamCalls = []
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/runs/stream') {
+      streamCalls.push({ path, options, body: JSON.parse(options.body) })
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+        body: stream,
+      }
+    }
+    throw Error(path)
+  })
+
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), {
+    target: { value: 'Отправить смету.\nПодготовить макет.' },
+  })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await waitFor(() => expect(streamCalls).toHaveLength(1))
+  expect(streamCalls[0].options.method).toBe('POST')
+  expect(streamCalls[0].options.headers.Accept).toBe('text/event-stream')
+  expect(streamCalls[0].body.mode).toBe('live')
+  expect(streamCalls[0].body.requestId).toBeTruthy()
+  expect(screen.getByRole('progressbar')).toBeTruthy()
+
+  const pushAndWait = async (chunk, expectedText) => {
+    await act(async () => {
+      streamController.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await screen.findByText(expectedText)
+  }
+
+  // Split one SSE frame across two byte chunks (including a multi-byte Cyrillic character) and include a heartbeat comment.
+  const planBytes = encoder.encode(': ping\n\nevent: progress\ndata: {"stage":"plan","chunks":2}\n\n')
+  const splitAt = Math.floor(planBytes.length / 2)
+  await act(async () => {
+    streamController.enqueue(planBytes.slice(0, splitAt))
+    await Promise.resolve()
+  })
+  await pushAndWait(planBytes.slice(splitAt), 'Подготовлено фрагментов: 2…')
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('15')
+  expect(screen.queryByText(/GigaChat ищет поручения/)).toBeNull()
+
+  await pushAndWait('event: progress\ndata: {"stage":"chunk_start","chunk":1,"total":2}\n\n', 'Разбираем фрагмент 1 из 2…')
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('20')
+
+  await pushAndWait('event: progress\ndata: {"stage":"chunk_repair","chunk":1,"total":2}\n\n', 'Уточняем привязку цитат (фрагмент 1 из 2)…')
+
+  await pushAndWait('event: progress\ndata: {"stage":"chunk_done","chunk":1,"total":2,"completed":1}\n\n', 'Готово фрагментов: 1 из 2…')
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('53')
+
+  await pushAndWait('event: progress\ndata: {"stage":"finalize","chunks":2}\n\n', 'Сверяем поручения с доской команды…')
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('90')
+  expect(document.querySelector('.protocol-progress')?.textContent).not.toMatch(/GigaChat/i)
+
+  await act(async () => {
+    streamController.enqueue(encoder.encode(`event: complete\ndata: ${JSON.stringify(liveRun)}\n\n`))
+    streamController.close()
+    await Promise.resolve()
+  })
+
+  await screen.findByRole('heading', { name: 'Разбор стрима' })
+  expect(screen.queryByRole('progressbar')).toBeNull()
+  expect(screen.getAllByRole('article')).toHaveLength(2)
+  expect(screen.getByText('Цитаты проверены по расшифровке · фрагментов: 2 · автоисправлений: 1')).toBeTruthy()
+  expect(document.body.textContent).not.toMatch(/GigaChat/)
+  expect(localStorage.getItem('replica.protocol.active.v1')).toBe('run1')
+  expect(sessionStorage.getItem('replica.protocol.pending.v2')).toBeNull()
+})
+
+test('falls back to POST /api/runs when /api/runs/stream returns 404 and preserves input on SSE error frame', async () => {
+  const calls = []
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/session') return response({ ok: true })
+    calls.push({ path, body: options.body ? JSON.parse(options.body) : null })
+    if (path === '/api/runs/stream') return response({ detail: 'Not found' }, 404)
+    if (path === '/api/runs') return response({ ...base, mode: 'live' })
+    throw Error(path)
+  })
+
+  const first = render(React.createElement(LiveProtocol))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await screen.findAllByRole('article')
+  expect(calls.map((c) => c.path)).toEqual(['/api/runs/stream', '/api/runs'])
+  expect(calls[1].body.requestId).toBe(calls[0].body.requestId)
+  first.unmount()
+
+  localStorage.clear()
+  sessionStorage.clear()
+  history.replaceState(null, '', '/')
+  fetch.mockReset()
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs/stream') {
+      return sseStreamResponse([
+        'event: progress\ndata: {"stage":"plan","chunks":1}\n\n',
+        'event: error\ndata: {"status":503,"code":"provider_timeout","detail":"Превышено время ожидания"}\n\n',
+      ])
+    }
+    if (path === '/api/runs' && JSON.parse(options.body).mode === 'manual') {
+      return response(base)
+    }
+    throw Error(path)
+  })
+
+  const second = render(React.createElement(LiveProtocol))
+  const transcript = await screen.findByLabelText('Расшифровка')
+  fireEvent.change(transcript, { target: { value: 'Важная расшифровка встречи' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  const alert = await screen.findByRole('alert')
+  expect(alert.textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
+  expect(screen.queryByRole('progressbar')).toBeNull()
+  expect(transcript.value).toBe('Важная расшифровка встречи')
+  expect(sessionStorage.getItem('replica.protocol.pending.v2')).toBeNull()
+  const savedRejected = JSON.parse(sessionStorage.getItem('replica.protocol.rejected-input.v1'))
+  expect(savedRejected.transcript).toBe('Важная расшифровка встречи')
+  expect(savedRejected.participants).toEqual(['Олег'])
+  second.unmount()
+
+  render(React.createElement(LiveProtocol))
+  expect((await screen.findByLabelText('Расшифровка')).value).toBe('Важная расшифровка встречи')
+  expect(screen.getByText('Олег')).toBeTruthy()
+})
+
+test('falls back when stream body is missing and replays mid-stream pending receipt via /api/runs', async () => {
+  const requests = []
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/runs/stream') {
+      requests.push({ path, body: JSON.parse(options.body) })
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+      }
+    }
+    if (path === '/api/runs') {
+      requests.push({ path, body: JSON.parse(options.body) })
+      return response({ ...base, mode: 'live' })
+    }
+    throw Error(path)
+  })
+
+  const first = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Тест без потока' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await screen.findAllByRole('article')
+  expect(requests.map((r) => r.path)).toEqual(['/api/runs/stream', '/api/runs'])
+  expect(requests[1].body.requestId).toBe(requests[0].body.requestId)
+  first.unmount()
+
+  localStorage.clear()
+  sessionStorage.clear()
+  history.replaceState(null, '', '/')
+  const { ReadableStream } = require('node:stream/web')
+  const encoder = new TextEncoder()
+  const replayCalls = []
+  fetch.mockReset()
+  fetch.mockImplementation(async (path, options = {}) => {
+    if (path === '/api/runs/stream') {
+      replayCalls.push({ path, body: JSON.parse(options.body) })
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: progress\ndata: {"stage":"plan","chunks":1}\n\n'))
+            controller.error(new TypeError('network lost mid-stream'))
+          },
+        }),
+      }
+    }
+    if (path === '/api/runs') {
+      replayCalls.push({ path, body: JSON.parse(options.body) })
+      return response({ ...base, mode: 'live' })
+    }
+    if (path === '/api/runs/run1') return response({ ...base, mode: 'live' })
+    throw Error(path)
+  })
+
+  const second = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Прерванный поток' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await screen.findByRole('alert')
+  const pendingStorageKey = Object.keys(sessionStorage).find((k) => k.startsWith('replica.protocol.pending.v2'))
+  const pending = JSON.parse(sessionStorage.getItem(pendingStorageKey))
+  expect(pending.path).toBe('/runs')
+  expect(pending.requestId).toBe(replayCalls[0].body.requestId)
+  second.unmount()
+
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  await screen.findAllByRole('article')
+  expect(replayCalls.map((c) => c.path)).toEqual(['/api/runs/stream', '/api/runs'])
+  expect(replayCalls[1].body).toEqual(replayCalls[0].body)
+})

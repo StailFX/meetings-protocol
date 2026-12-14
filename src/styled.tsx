@@ -213,6 +213,25 @@ export const FlagNoticeBanner = styled.p`
   line-height: 1.45;
 `
 
+export const ProgressBox = styled.div`
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid #d5e2d2;
+  background: ${({ theme }) => resolveTheme(theme).surfaceSoft};
+  animation: ${protocolFadeIn} 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  span {
+    overflow-wrap: anywhere;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none !important;
+  }
+`
+
 export const StartGrid = styled.div`
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr);
