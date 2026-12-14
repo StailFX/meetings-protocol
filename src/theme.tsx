@@ -139,6 +139,10 @@ export const protocolGlobalStyles = css`
   .replica-protocol .protocol-fields > * {
     min-width: 0;
   }
+  .replica-protocol fieldset.protocol-fields [role='combobox'] > [id$='-value'] {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .replica-protocol [role='dialog'] {
     max-width: calc(100vw - 24px);
   }

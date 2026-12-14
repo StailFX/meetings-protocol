@@ -6,6 +6,7 @@ async function mockEditor(page) {
   const fixture = require('../fixtures/protocol_edge_cases.json')
   const sample = fixture.cases.find(item => item.id === 'self-commitment')
   const segment = sample.segments[0]
+  const assignee = 'Александра Константиновна Рождественская-Белозерская'
   const url = process.env.F2_EDITOR_URL || 'http://127.0.0.1:5174/'
   assert.equal(new URL(url).hostname, '127.0.0.1')
   await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -22,7 +23,8 @@ async function mockEditor(page) {
     if (!req.url().endsWith('/runs') || req.method() !== 'POST') return route.abort()
     return route.fulfill({ json: {
       ...req.postDataJSON(), runId: 'draft', revision: 1, segments: sample.segments,
-      actions: [{ ...sample.expected.actions[0], id: 'a1', segmentId: segment.id, quote: segment.text }],
+      participants: [segment.speaker, assignee],
+      actions: [{ ...sample.expected.actions[0], assignee, id: 'a1', segmentId: segment.id, quote: segment.text }],
       decisions: [], openQuestions: [],
     } })
   })
@@ -40,6 +42,11 @@ async function mockEditor(page) {
       await page.setViewportSize({ width, height: 800 })
       assert.equal(await page.locator('input[type=date],select').count(), 0)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label + width)
+      if (label === 'Срок') {
+        const name = page.getByRole('combobox', { name: /Исполнитель/ }).getByText(assignee, { exact: true })
+        assert.ok(await name.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
+          'Assignee name should wrap without clipping at ' + width)
+      }
       const trigger = page.getByLabel(label, { exact: true })
       await trigger.press('Enter')
       const dialog = page.getByRole('dialog')
