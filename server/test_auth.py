@@ -445,9 +445,10 @@ class AuthCase(unittest.TestCase):
 
         # Explicit assigneeUserId wins over name matching and must be a team member.
         explicit = self.published_task(
-            clients["lead"], assignee="Ольга", request="e", assignee_user=ids["owner"]
+            clients["lead"], assignee="Гость", request="e", assignee_user=ids["owner"]
         )
         self.assertEqual(explicit["assigneeUserId"], ids["owner"])
+        self.assertEqual(explicit["assignee"], "Ольга")
         # A name with no matching account stays unbound: only managers can act on it.
         unbound = self.published_task(clients["lead"], assignee="Гость", request="u")
         self.assertNotIn("assigneeUserId", unbound)

@@ -247,6 +247,8 @@ class Store:
             assignee_user = _assignee_user(a, members)
             if assignee_user:
                 task["assigneeUserId"] = assignee_user
+                # Preserve the spoken name in the protocol, display the account on the board.
+                task["assignee"] = next(m["name"] for m in members if m["id"] == assignee_user)
             self.execute(
                 db,
                 "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
