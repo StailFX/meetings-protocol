@@ -2,7 +2,7 @@ import { ApiError, createApiClient } from '@replica/ui/api'
 
 export { ApiError }
 
-export type Fields = { title: string; assignee: string | null; dueDate: string | null }
+export type Fields = { assigneeUserId?: string | null; title: string; assignee: string | null; dueDate: string | null }
 export type Action = Fields & {
   id: string
   segmentId: string
@@ -222,4 +222,15 @@ export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
   }
 
   return { pendingCommand, rejectedInput, replay, mutate }
+}
+
+export type TeamAccount = { id: string; name: string; role: string }
+
+export async function listTeamAccounts(onUnauthorized: () => void): Promise<TeamAccount[]> {
+  const data = await api<{ members?: TeamAccount[] }>('/team/members', undefined, onUnauthorized)
+  if (!Array.isArray(data.members) || !data.members.every(m =>
+    m && typeof m.id === 'string' && m.id && typeof m.name === 'string' && m.name.trim() &&
+    ['owner', 'lead', 'member', 'viewer'].includes(m.role)
+  )) throw new Error('Не удалось проверить состав команды.')
+  return data.members.map(({ id, name, role }) => ({ id, name, role }))
 }

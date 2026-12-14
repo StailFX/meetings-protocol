@@ -101,7 +101,7 @@ test('creates a manual run, saves one answer, restores the server revision and p
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByLabelText('Способ разбора'))
-  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
+  fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   let card = within((await screen.findAllByRole('article'))[0])
   fireEvent.click(card.getByLabelText('Исполнитель'))
@@ -281,7 +281,7 @@ test.each([429, 503])('allows manual submission after provider error %s', async 
   expect((await screen.findByLabelText('Расшифровка')).value).toBe('Текст встречи')
   expect(screen.getByText('Олег')).toBeTruthy()
   fireEvent.click(screen.getByLabelText('Способ разбора'))
-  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
+  fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
 })
@@ -329,7 +329,7 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByLabelText('Способ разбора'))
-  fireEvent.click(screen.getByRole('option', { name: /Без модели/ }))
+  fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   await screen.findAllByRole('article')
 
@@ -426,7 +426,7 @@ test('formats Russian hero metadata without AI jargon and opens a recent meeting
   const modeSelect = await screen.findByLabelText('Способ разбора')
   fireEvent.click(modeSelect)
   const optionLabels = screen.getAllByRole('option').map((o) => o.textContent)
-  expect(optionLabels).toEqual(['GigaChat', 'Без модели'])
+  expect(optionLabels).toEqual(['Авторазбор', 'По репликам'])
   fireEvent.keyDown(modeSelect, { key: 'Escape' })
   expect(document.body.textContent).not.toMatch(/Ручной разбор/)
   expect(screen.getByText('Как это работает')).toBeTruthy()
@@ -476,18 +476,18 @@ test('aiParseEnabled={false} forces deterministic mode, shows Russian notice wit
   )
 
   const modeSelect = await screen.findByLabelText('Способ разбора')
-  expect(modeSelect.textContent).toBe('Без модели')
+  expect(modeSelect.textContent).toBe('По репликам')
   fireEvent.click(modeSelect)
-  expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Без модели'])
+  expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['По репликам'])
   expect(
     screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
   ).toBeTruthy()
   expect(document.body.textContent).not.toMatch(/GigaChat|PostgreSQL|IndexedDB/)
   expect(container.querySelectorAll('main').length).toBe(1)
 
-  expect(screen.queryByRole('option', { name: 'GigaChat' })).toBeNull()
+  expect(screen.queryByRole('option', { name: 'Авторазбор' })).toBeNull()
   fireEvent.keyDown(modeSelect, { key: 'Escape' })
-  expect(modeSelect.textContent).toBe('Без модели')
+  expect(modeSelect.textContent).toBe('По репликам')
   expect(selectProvider(store.getState())).toBe('deterministic')
   expect(selectAiParseEnabled(store.getState())).toBe(false)
 
@@ -627,4 +627,28 @@ test('keeps the form hidden while the initial meeting picker is pending', async 
   expect(screen.queryByLabelText('Расшифровка')).toBeNull()
   await act(async () => { finish([]) })
   expect(await screen.findByLabelText('Расшифровка')).toBeTruthy()
+})
+
+test('editor can connect a spoken name to an eligible team account before publishing', async () => {
+  const action = { ...base.actions[0], assignee:'Анна', dueDate:'2026-12-18' }
+  const run = { ...base, actions:[action] }
+  let answer
+  fetch.mockImplementation(async (path, options) => {
+    if (path === '/api/runs/run1') return response(run)
+    if (path === '/api/team/members') return response({members:[
+      {id:'m1', name:'Анна Петрова', role:'member'}, {id:'v1', name:'Анна', role:'viewer'}
+    ]})
+    if (path === '/api/runs/run1/answer') {
+      answer = JSON.parse(options.body)
+      return response({...run, revision:2, actions:[{...action, assigneeUserId:answer.assigneeUserId}]})
+    }
+    throw Error(path)
+  })
+  render(React.createElement(LiveProtocol, {context:{route:'/protocols/run1', auth:{role:'lead', user:{id:'lead1'}}}}))
+  fireEvent.click(await screen.findByLabelText('Аккаунт в команде'))
+  expect(screen.queryByRole('option', {name:'Анна'})).toBeNull()
+  fireEvent.click(screen.getByRole('option', {name:'Анна Петрова'}))
+  fireEvent.click(screen.getByRole('button',{name:'Сохранить правки'}))
+  await screen.findByText('Правки сохранены.')
+  expect(answer).toMatchObject({assignee:'Анна', assigneeUserId:'m1'})
 })

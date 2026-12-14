@@ -13,7 +13,7 @@ import {
 } from '@replica/ui'
 import { useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
-import { activeRunKey, api, ApiError, protocolCommands, setApiBaseUrl } from './protocolApi'
+import { activeRunKey, api, ApiError, listTeamAccounts, type TeamAccount, protocolCommands, setApiBaseUrl } from './protocolApi'
 import type { Action, Fields, Run } from './protocolApi'
 import {
   apiModeToProvider,
@@ -224,6 +224,7 @@ function Row({
   action,
   draft,
   people,
+  accounts,
   selected,
   disabled,
   source,
@@ -236,6 +237,7 @@ function Row({
   action: Action
   draft?: Partial<Fields>
   people: string[]
+  accounts?: TeamAccount[] | null
   selected: boolean
   disabled: boolean
   source: boolean
@@ -247,6 +249,13 @@ function Row({
 }) {
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
+  const normalize = (name: string) => name.trim().toLowerCase()
+  const matches = accounts?.filter(m => normalize(m.name) === normalize(fields.assignee ?? ''))
+  const linked = fields.assigneeUserId
+    ? accounts?.find(m => m.id === fields.assigneeUserId)
+    : matches?.length === 1 ? matches[0] : undefined
+  const needsAccount = fields.assignee && !published && accounts !== undefined &&
+    (!linked || linked.role === 'viewer' || linked.name !== fields.assignee || Boolean(fields.assigneeUserId))
   const dirty = Boolean(draft && Object.keys(draft).length)
   const missing = question(fields)
   const tone = published ? 'published' : dirty ? 'dirty' : missing ? 'clarify' : 'ready'
@@ -315,6 +324,22 @@ function Row({
           onChange={(v) => change('dueDate', v)}
           clearable
         />
+        {needsAccount && (accounts?.some(m => m.role !== 'viewer') ? (
+          <Select
+            className="protocol-title"
+            label="Аккаунт в команде"
+            disabled={disabled}
+            value={linked && linked.role !== 'viewer' ? linked.id : ''}
+            hint={linked && linked.role !== 'viewer' ? 'Поручение получит этот участник.' : 'Без привязки исполнитель не сможет принять поручение.'}
+            options={accounts.filter(m => m.role !== 'viewer').map(m => ({
+              value: m.id,
+              label: accounts.some(other => other.id !== m.id && normalize(other.name) === normalize(m.name))
+                ? m.name + ' · ' + m.id.slice(-6) : m.name,
+            }))}
+            placeholder="Выберите аккаунт"
+            onChange={id => change('assigneeUserId', id)}
+          />
+        ) : <p className="protocol-question protocol-title">Не удалось сопоставить исполнителя. Проверьте назначение на доске.</p>)}
       </fieldset>
       <div data-segment={action.segmentId}>
         <Disclosure variant="plain" summary="Исходная реплика" key={String(source)} defaultOpen={source}>
@@ -377,6 +402,18 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const [waiting, setWaiting] = useState(false)
   const [params] = useState(() => startParams(context?.route))
   const [run, setRun] = useState<Run | null>(null)
+  const rosterKey = authenticated && canEdit && context?.auth?.user?.id && run?.actions.some(a => !a.taskId)
+    ? JSON.stringify([context.apiBaseUrl, context.auth.team?.id, context.auth.user.id, run.runId]) : ''
+  const [roster, setRoster] = useState<{ key: string; accounts: TeamAccount[] | null }>()
+  useEffect(() => {
+    if (!rosterKey || !onUnauthorized) return
+    let stale = false
+    listTeamAccounts(onUnauthorized).then(
+      accounts => { if (!stale) setRoster({ key: rosterKey, accounts }) },
+      () => { if (!stale) setRoster({ key: rosterKey, accounts: null }) },
+    )
+    return () => { stale = true }
+  }, [rosterKey])
   useEffect(() => {
     if (!busy || run) {
       setWaiting(false)
@@ -658,6 +695,10 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       const next = { ...previous }
       const edited = { ...previous[action.id], [field]: value }
       if (action[field] === value) delete edited[field]
+      if (field === 'assignee') {
+        if (value !== action.assignee && action.assigneeUserId) edited.assigneeUserId = null
+        else delete edited.assigneeUserId
+      }
       if (Object.keys(edited).length) next[action.id] = edited
       else delete next[action.id]
       return next
@@ -667,13 +708,14 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
 
   function save(action: Action) {
     if (!run) return
-    const { title, assignee, dueDate } = { ...action, ...drafts[action.id] }
+    const { title, assignee, assigneeUserId, dueDate } = { ...action, ...drafts[action.id] }
     void perform(async () => {
       const saved = await mutate<Run>(runPath + '/answer', {
         expectedRevision: run.revision,
         actionId: action.id,
         title,
         assignee,
+        ...(assigneeUserId ? { assigneeUserId } : {}),
         dueDate,
       })
       setRun(saved)
@@ -910,12 +952,15 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   />
                   <Select
                     label="Способ разбора"
+                    hint={effectiveMode === 'live'
+                      ? 'GigaChat получит расшифровку и найдёт поручения, решения и вопросы.'
+                      : 'По одной карточке на реплику. Исполнителей и сроки вы укажете сами.'}
                     error={fieldErrors.mode}
                     disabled={busy}
                     value={effectiveMode}
                     options={[
-                      ...(isAiParseEnabled ? [{ value: 'live' as const, label: 'GigaChat' }] : []),
-                      { value: 'manual' as const, label: 'Без модели' },
+                      ...(isAiParseEnabled ? [{ value: 'live' as const, label: 'Авторазбор' }] : []),
+                      { value: 'manual' as const, label: 'По репликам' },
                     ]}
                     onChange={(mode) => {
                       dispatch(setProvider(apiModeToProvider(mode)))
@@ -1017,6 +1062,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   key={action.id}
                   action={action}
                   people={run.participants}
+                  accounts={roster?.key === rosterKey ? roster.accounts : undefined}
                   draft={drafts[action.id]}
                   disabled={busy || !canEdit}
                   source={sourceId === action.segmentId}
