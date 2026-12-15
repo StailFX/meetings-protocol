@@ -118,9 +118,14 @@ export const protocolGlobalStyles = css`
   }
 
   .replica-protocol .protocol-picker {
-    width: 300px;
+    width: 340px;
     max-width: 100%;
     grid-template-columns: minmax(0, 1fr);
+  }
+  .replica-protocol .protocol-picker [role='combobox'] > span:first-of-type {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .replica-protocol .protocol-picker [role='listbox'] {
     width: 100%;
@@ -191,7 +196,7 @@ export const protocolGlobalStyles = css`
     min-height: 1.55em;
   }
   @media (max-width: 560px) {
-    .replica-protocol :is(.protocol-audio, .protocol-start-actions, article footer, .protocol-publish-bar, .protocol-nav) > button {
+    .replica-protocol :is(.protocol-audio, .protocol-start-actions, article footer, .protocol-publish-bar, .protocol-nav) > :is(button, a) {
       width: 100%;
       min-width: 0;
     }

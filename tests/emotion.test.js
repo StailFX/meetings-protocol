@@ -4,6 +4,7 @@ const { render } = require('@testing-library/react')
 const {
   ProtocolEmotionProvider,
   createProtocolEmotionCache,
+  protocolGlobalStyles,
   protocolTheme,
 } = require('../src/theme')
 const Screen = require('../src/Screen').default
@@ -45,5 +46,9 @@ describe('Emotion theme, cache isolation, and styled rendering', () => {
     expect(rpStyles.length).toBeGreaterThan(0)
     expect(container.querySelectorAll('style').length).toBe(0)
     expect(container.querySelectorAll('main').length).toBe(1)
+
+    const cssText = protocolGlobalStyles.styles
+    expect(cssText).toContain('.protocol-publish-bar, .protocol-nav) > :is(button, a)')
+    expect(cssText).toContain(".protocol-picker [role='combobox'] > span:first-of-type")
   })
 })
