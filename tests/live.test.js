@@ -1072,3 +1072,37 @@ test('uses TextDecoder branch when available and flushes trailing decoder state 
     else global.TextDecoder = previousTextDecoder
   }
 })
+
+test('deduplicates participants case-insensitively and auto-matches team accounts regardless of case', async () => {
+  let submitted
+  fetch.mockImplementation(async (path, options) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs') {
+      submitted = JSON.parse(options.body)
+      return response({
+        ...base,
+        participants: submitted.participants,
+        actions: [{ ...base.actions[0], assignee: 'АННА', dueDate: '2026-12-18' }],
+      })
+    }
+    if (path === '/api/team/members') {
+      return response({ members: [{ id: 'm1', name: 'Анна', role: 'member' }] })
+    }
+    throw Error(path)
+  })
+
+  render(React.createElement(LiveProtocol, {
+    context: { auth: { role: 'lead', user: { id: 'lead1' } } },
+    aiParseEnabled: false,
+  }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'АННА: Отправлю смету.' } })
+  const participantsInput = screen.getByLabelText('Участники')
+  fireEvent.change(participantsInput, { target: { value: 'Анна, АННА' } })
+  fireEvent.keyDown(participantsInput, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await screen.findByRole('heading', { name: 'Отправить смету' })
+  expect(submitted.participants).toEqual(['Анна'])
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/team/members', expect.any(Object)))
+  expect(screen.queryByLabelText('Аккаунт в команде')).toBeNull()
+})

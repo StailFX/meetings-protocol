@@ -728,9 +728,21 @@ _FIRST_PERSON_RE = re.compile(
 )
 
 
+def _match_participant(name, participants):
+    if not isinstance(name, str):
+        return None
+    key = name.strip().casefold()
+    if not key:
+        return None
+    for participant in participants:
+        if isinstance(participant, str) and participant.strip().casefold() == key:
+            return participant
+    return None
+
+
 def _supported_assignee(item, exact_quote, source, participants):
-    name = item.assignee
-    if not name or name not in participants:
+    name = _match_participant(item.assignee, participants)
+    if not name:
         return None
     # Strip the speaker label: identifying who spoke doesn't assign their task.
     label = re.match(r"^([^:\n]{1,120}):\s*", source["text"])
@@ -750,13 +762,14 @@ def _build_clarification_hint(item, exact_quote, assignee, due, participants):
     reasons = []
     if assignee is None:
         if item.assignee:
-            if item.assignee not in participants:
+            canonical = _match_participant(item.assignee, participants)
+            if canonical is None:
                 reasons.append(
                     f"Исполнитель «{item.assignee}» отсутствует в списке участников встречи"
                 )
             else:
                 reasons.append(
-                    f"В цитате нет явного назначения на {item.assignee}"
+                    f"В цитате нет явного назначения на {canonical}"
                 )
         else:
             reasons.append("Исполнитель не назван в цитате")

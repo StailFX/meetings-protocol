@@ -296,6 +296,30 @@ function question(fields: Fields) {
   return null
 }
 
+function normalizeName(name: string | null | undefined) {
+  return typeof name === 'string' ? name.trim().toLocaleLowerCase('ru') : ''
+}
+
+function dedupeNames(names: readonly string[]) {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of names) {
+    const trimmed = raw.trim()
+    const key = normalizeName(trimmed)
+    if (trimmed && !seen.has(key)) {
+      seen.add(key)
+      result.push(trimmed)
+    }
+  }
+  return result
+}
+
+function matchName(name: string | null | undefined, people: readonly string[]) {
+  const key = normalizeName(name)
+  if (!key) return null
+  return people.find((person) => normalizeName(person) === key) ?? null
+}
+
 type Drafts = Record<string, Partial<Fields>>
 
 function Row({
@@ -331,13 +355,12 @@ function Row({
 }) {
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
-  const normalize = (name: string) => name.trim().toLowerCase()
-  const matches = accounts?.filter(m => normalize(m.name) === normalize(fields.assignee ?? ''))
+  const matches = accounts?.filter(m => normalizeName(m.name) === normalizeName(fields.assignee))
   const linked = fields.assigneeUserId
     ? accounts?.find(m => m.id === fields.assigneeUserId)
     : matches?.length === 1 ? matches[0] : undefined
   const needsAccount = fields.assignee && !published && accounts !== undefined &&
-    (!linked || linked.role === 'viewer' || linked.name !== fields.assignee || Boolean(fields.assigneeUserId))
+    (!linked || linked.role === 'viewer' || normalizeName(linked.name) !== normalizeName(fields.assignee) || Boolean(fields.assigneeUserId))
   const dirty = Boolean(draft && Object.keys(draft).length)
   const missing = question(fields)
   const tone = published ? 'published' : dirty ? 'dirty' : missing ? 'clarify' : 'ready'
@@ -421,7 +444,7 @@ function Row({
           label="Исполнитель"
           hint={origin('assignee')}
           disabled={disabled || published}
-          value={fields.assignee ?? ''}
+          value={matchName(fields.assignee, people) ?? fields.assignee ?? ''}
           onChange={(v) => change('assignee', v || null)}
           options={[
             { value: '', label: 'Выбрать участника' },
@@ -445,7 +468,7 @@ function Row({
             hint={linked && linked.role !== 'viewer' ? 'Поручение получит этот участник.' : 'Без привязки исполнитель не сможет принять поручение.'}
             options={accounts.filter(m => m.role !== 'viewer').map(m => ({
               value: m.id,
-              label: accounts.some(other => other.id !== m.id && normalize(other.name) === normalize(m.name))
+              label: accounts.some(other => other.id !== m.id && normalizeName(other.name) === normalizeName(m.name))
                 ? m.name + ' · ' + m.id.slice(-6) : m.name,
             }))}
             placeholder="Выберите аккаунт"
@@ -1066,7 +1089,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                         .flatMap((tag) => tag.split(/[;,\n]/))
                         .map((tag) => tag.trim())
                         .filter(Boolean)
-                      setParticipants([...new Set(names)])
+                      setParticipants(dedupeNames(names))
                       clearFieldErrors()
                     }}
                     placeholder="Анна, Олег"

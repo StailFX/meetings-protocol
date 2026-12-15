@@ -1330,3 +1330,22 @@ class RunsStreamTests(unittest.TestCase):
             )
             self.assertEqual(forbidden.status_code, 403)
             self.assertEqual(forbidden.json()["code"], "forbidden")
+
+    def test_supported_assignee_matches_participants_case_insensitively(self):
+        item = provider.ProposedAction(
+            title="Подготовить смету",
+            assignee="АННА",
+            deadlineText=None,
+            segmentId="s1",
+            quote="АННА подготовит смету",
+        )
+        source = {"id": "s1", "text": "Олег: АННА подготовит смету", "speaker": "Олег"}
+        self.assertEqual(
+            provider._supported_assignee(item, item.quote, source, ["Анна", "Олег"]),
+            "Анна",
+        )
+        hint = provider._build_clarification_hint(
+            item, "Нужно подготовить смету", None, None, ["Анна", "Олег"]
+        )
+        self.assertIn("явного назначения на Анна", hint)
+        self.assertNotIn("отсутствует в списке участников", hint)

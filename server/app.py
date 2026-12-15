@@ -26,7 +26,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import assistants, auth, transcription
 from . import imported_meetings as imports
 from .auth import CONTRIBUTORS, WRITERS, Member, current_member, require_role
-from .store import FlowError, Store, phase, uid
+from .store import FlowError, Store, dedupe_people, match_person, phase, uid
 
 log = logging.getLogger("replica.api")
 
@@ -238,7 +238,7 @@ def build_run(body, imported=None, existing_tasks=None, on_progress=None):
     lines = [line.strip() for line in body["transcript"].splitlines() if line.strip()]
     if not lines or len(lines) > 500 or any(len(line) > 3000 for line in lines):
         raise FlowError(422, "Укажите от 1 до 500 реплик, до 3000 символов в каждой.")
-    people = list(dict.fromkeys(body["participants"]))
+    people = dedupe_people(body["participants"])
     if imported is not None:
         segments = imports.source_segments(imported)
         if len(segments) > 500 or any(len(s["text"]) > 3000 for s in segments):
@@ -251,7 +251,7 @@ def build_run(body, imported=None, existing_tasks=None, on_progress=None):
                 {
                     "id": f"s{index}",
                     "text": line,
-                    "speaker": speaker if delimiter and speaker in people else None,
+                    "speaker": match_person(speaker, people) if delimiter else None,
                 }
             )
     if body["mode"] == "live":

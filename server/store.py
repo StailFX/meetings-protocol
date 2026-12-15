@@ -29,6 +29,37 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def person_key(name):
+    return name.strip().casefold() if isinstance(name, str) else ""
+
+
+def same_person(left, right):
+    key = person_key(left)
+    return bool(key) and key == person_key(right)
+
+
+def dedupe_people(names):
+    seen = set()
+    result = []
+    for raw in names:
+        trimmed = raw.strip()
+        key = trimmed.casefold()
+        if trimmed and key not in seen:
+            seen.add(key)
+            result.append(trimmed)
+    return result
+
+
+def match_person(name, people):
+    key = person_key(name)
+    if not key:
+        return None
+    for candidate in people:
+        if person_key(candidate) == key:
+            return candidate
+    return None
+
+
 class Store:
     execute = staticmethod(sqlite3.Connection.execute)
     saver = TransactionSaver
@@ -195,16 +226,20 @@ class Store:
             raise FlowError(404, "Поручение не найдено.")
         if action["taskId"]:
             raise FlowError(409, "Поручение уже опубликовано.")
-        if body["assignee"] is not None and body["assignee"] not in run["participants"]:
-            raise FlowError(422, "Выберите исполнителя из участников встречи.")
-        if body.get("assigneeUserId") and body["assignee"] is not None:
+        assignee = body["assignee"]
+        if assignee is not None:
+            assignee = match_person(assignee, run["participants"])
+            if assignee is None:
+                raise FlowError(422, "Выберите исполнителя из участников встречи.")
+        if body.get("assigneeUserId") and assignee is not None:
             action["assigneeUserId"] = body["assigneeUserId"]
-        elif body["assignee"] != action["assignee"] or body["assignee"] is None:
+        elif not same_person(assignee, action["assignee"]) or assignee is None:
             action.pop("assigneeUserId", None)
+        updates = {"title": body["title"], "assignee": assignee, "dueDate": body["dueDate"]}
         for field in ("title", "assignee", "dueDate"):
-            if body[field] != action[field]:
+            if updates[field] != action[field]:
                 action["origins"][field] = "manual"
-                action[field] = body[field]
+                action[field] = updates[field]
         if action["assignee"] and action["dueDate"]:
             action.pop("clarificationHint", None)
 
@@ -422,7 +457,7 @@ class Store:
             next_user = patch.get("assigneeUserId")
             if member is None:
                 actor = body.get("actor")
-                if not actor or task.get("assignee") != actor or next_user is not None:
+                if not same_person(task.get("assignee"), actor) or next_user is not None:
                     raise FlowError(
                         403, "Только назначенный исполнитель может изменить поручение."
                     )
@@ -1047,7 +1082,7 @@ def _assignee_user(action, members):
     if action.get("assigneeUserId"):
         # A removed or demoted explicit pick must not silently switch to a namesake.
         return action["assigneeUserId"] if action["assigneeUserId"] in ids else None
-    same = [m["id"] for m in members if m["name"].strip().casefold() == (action.get("assignee") or "").strip().casefold()]
+    same = [m["id"] for m in members if same_person(m["name"], action.get("assignee"))]
     return same[0] if len(same) == 1 else None
 
 

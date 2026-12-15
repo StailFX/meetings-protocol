@@ -272,6 +272,15 @@ class Imports(unittest.TestCase):
             {"Планёрка по смете", "Согласование договора", "Подготовка запуска"},
         )
 
+    def test_import_deduplicates_participants_and_matches_speakers_case_insensitively(self):
+        body = import_body()
+        body["requestId"] = "case-import"
+        body["participants"] = ["Анна", "АННА", "Олег"]
+        body["transcript"]["segments"][0]["speakerId"] = "анна"
+        saved = self.save(body)
+        self.assertEqual(saved["participants"], ["Анна", "Олег"])
+        self.assertEqual(saved["transcript"]["segments"][0]["speakerId"], "Анна")
+
 
 @unittest.skipUnless(
     os.environ.get("REPLICA_TEST_POSTGRES_DSN"), "set REPLICA_TEST_POSTGRES_DSN"

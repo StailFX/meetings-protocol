@@ -491,3 +491,83 @@ class FlowTest(unittest.TestCase):
                 "/api/runs", json=dict(self.input, mode="manual", requestId="manual-ok")
             )
             self.assertEqual(manual.status_code, 200, manual.text)
+
+    def test_person_names_are_case_insensitive_across_run_edit_and_task_updates(self):
+        run_resp = self.client.post(
+            "/api/runs",
+            json={
+                "requestId": "case-run",
+                "transcript": "АННА: Отправлю смету завтра.",
+                "participants": ["Анна", "АННА", "Олег"],
+                "mode": "manual",
+                "meetingDate": "2026-12-15",
+                "timeZone": "Europe/Moscow",
+            },
+        )
+        self.assertEqual(run_resp.status_code, 200, run_resp.text)
+        run = run_resp.json()
+        self.assertEqual(run["participants"], ["Анна", "Олег"])
+        self.assertEqual(run["segments"][0]["speaker"], "Анна")
+
+        action_id = run["actions"][0]["id"]
+        edited = self.client.post(
+            f"/api/runs/{run['runId']}/answer",
+            json={
+                "requestId": "case-answer",
+                "expectedRevision": 1,
+                "actionId": action_id,
+                "title": "Отправить смету",
+                "assignee": "АННА",
+                "dueDate": "2026-12-17",
+            },
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["actions"][0]["assignee"], "Анна")
+
+        caps_run = self.client.post(
+            "/api/runs",
+            json={
+                "requestId": "caps-run",
+                "transcript": "АННА: Подготовить отчёт.",
+                "participants": ["АННА"],
+                "mode": "manual",
+                "meetingDate": "2026-12-15",
+                "timeZone": "Europe/Moscow",
+            },
+        ).json()
+        caps_action = caps_run["actions"][0]["id"]
+        self.assertEqual(
+            self.client.post(
+                f"/api/runs/{caps_run['runId']}/answer",
+                json={
+                    "requestId": "caps-answer",
+                    "expectedRevision": 1,
+                    "actionId": caps_action,
+                    "title": "Подготовить отчёт",
+                    "assignee": "АННА",
+                    "dueDate": "2026-12-17",
+                },
+            ).status_code,
+            200,
+        )
+        published = self.client.post(
+            f"/api/runs/{caps_run['runId']}/publish",
+            json={
+                "requestId": "caps-publish",
+                "expectedRevision": 2,
+                "proposalIds": [caps_action],
+            },
+        ).json()
+        task_id = published["taskIds"][0]
+
+        accepted = self.client.post(
+            f"/api/tasks/{task_id}",
+            json={
+                "requestId": "caps-accept",
+                "expectedRevision": 1,
+                "actor": "Анна",
+                "patch": {"assignmentState": "accepted"},
+            },
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["assignmentState"], "accepted")

@@ -172,11 +172,22 @@ class MeetingImport(StrictModel):
             raise ValueError("Неизвестный часовой пояс.") from None
         if (self.meetingId is None) != (self.expectedRevision is None):
             raise ValueError("Укажите версию редактируемой встречи.")
-        if not self.title.strip() or any(
-            s.speakerId is not None and s.speakerId not in self.participants
-            for s in self.transcript.segments
-        ):
+        if not self.title.strip():
             raise ValueError("Проверьте название и участников встречи.")
+        by_key: dict[str, str] = {}
+        deduped: list[str] = []
+        for participant in self.participants:
+            key = participant.strip().casefold()
+            if key not in by_key:
+                by_key[key] = participant
+                deduped.append(participant)
+        self.participants = deduped
+        for segment in self.transcript.segments:
+            if segment.speakerId is not None:
+                canonical = by_key.get(segment.speakerId.strip().casefold())
+                if canonical is None:
+                    raise ValueError("Проверьте название и участников встречи.")
+                segment.speakerId = canonical
         return self
 
 
