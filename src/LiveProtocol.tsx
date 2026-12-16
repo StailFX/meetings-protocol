@@ -12,7 +12,7 @@ import {
   TextField,
   getTimeZoneOptions,
 } from '@replica/ui'
-import { useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
+import { memo, useCallback, useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
 import { activeRunKey, api, ApiError, listTeamAccounts, type TeamAccount, protocolCommands, setApiBaseUrl } from './protocolApi'
 import type { Action, Fields, Run, RunProgressEvent } from './protocolApi'
@@ -322,7 +322,7 @@ function matchName(name: string | null | undefined, people: readonly string[]) {
 
 type Drafts = Record<string, Partial<Fields>>
 
-function Row({
+const Row = memo(function Row({
   action,
   draft,
   people,
@@ -334,8 +334,8 @@ function Row({
   change,
   save,
   select,
-  openSource,
-  openRelatedTask,
+  navigate,
+  meetingId,
   relatedTaskHref,
 }: {
   action: Action
@@ -346,13 +346,18 @@ function Row({
   disabled: boolean
   source: boolean
   conflict: boolean
-  change: (field: keyof Fields, value: string | null) => void
-  save: () => void
-  select: () => void
-  openSource?: () => void
-  openRelatedTask?: () => void
+  change: (action: Action, field: keyof Fields, value: string | null) => void
+  save: (action: Action) => void
+  select: (id: string) => void
+  navigate?: ProtocolContext['navigate']
+  meetingId: string
   relatedTaskHref?: string
 }) {
+  const openSource = navigate && (() => navigate(
+    `/sources/${encodeURIComponent(meetingId)}/segments/${encodeURIComponent(action.segmentId)}`,
+  ))
+  const related = action.relatedTask
+  const openRelatedTask = navigate && related && (() => navigate(`/board/tasks/${encodeURIComponent(related.id)}`))
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
   const matches = accounts?.filter(m => normalizeName(m.name) === normalizeName(fields.assignee))
@@ -438,14 +443,14 @@ function Row({
           hint={origin('title')}
           disabled={disabled || published}
           value={fields.title}
-          onValueChange={(v) => change('title', v)}
+          onValueChange={(v) => change(action, 'title', v)}
         />
         <Select
           label="Исполнитель"
           hint={origin('assignee')}
           disabled={disabled || published}
           value={matchName(fields.assignee, people) ?? fields.assignee ?? ''}
-          onChange={(v) => change('assignee', v || null)}
+          onChange={(v) => change(action, 'assignee', v || null)}
           options={[
             { value: '', label: 'Выбрать участника' },
             ...people.map((value) => ({ value, label: value })),
@@ -456,7 +461,7 @@ function Row({
           hint={origin('dueDate')}
           disabled={disabled || published}
           value={fields.dueDate}
-          onChange={(v) => change('dueDate', v)}
+          onChange={(v) => change(action, 'dueDate', v)}
           clearable
         />
         {needsAccount && (accounts?.some(m => m.role !== 'viewer') ? (
@@ -472,7 +477,7 @@ function Row({
                 ? m.name + ' · ' + m.id.slice(-6) : m.name,
             }))}
             placeholder="Выберите аккаунт"
-            onChange={id => change('assigneeUserId', id)}
+            onChange={id => change(action, 'assigneeUserId', id)}
           />
         ) : <p className="protocol-question protocol-title">Не удалось сопоставить исполнителя. Проверьте назначение на доске.</p>)}
       </fieldset>
@@ -495,20 +500,20 @@ function Row({
           type="button"
           variant="secondary"
           disabled={disabled || published || !dirty || !fields.title.trim()}
-          onClick={save}
+          onClick={() => save(action)}
         >
           Сохранить правки
         </Button>
         <Checkbox
           label="Выбрать к публикации"
           checked={selected}
-          onChange={select}
+          onChange={() => select(action.id)}
           disabled={disabled || published || dirty || Boolean(missing)}
         />
       </footer>
     </ActionCard>
   )
-}
+})
 
 function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolProps) {
   const authenticated = context?.auth?.mode !== 'legacy' && Boolean(context?.flags?.auth || context?.auth)
@@ -676,7 +681,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       const restored = target
         ? await api<Run>('/runs/' + encodeURIComponent(target), undefined, onUnauthorized)
         : null
-      await picker
+      if (!restored) await picker
       if (active) {
         setRun(restored)
         dispatch(setSelectedRunId(restored?.runId ?? null))
@@ -838,7 +843,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
     }
   }
 
-  function change(action: Action, field: keyof Fields, value: string | null) {
+  const change = useCallback((action: Action, field: keyof Fields, value: string | null) => {
     setDrafts((previous) => {
       const next = { ...previous }
       const edited = { ...previous[action.id], [field]: value }
@@ -851,8 +856,17 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       else delete next[action.id]
       return next
     })
-    setChoices((ids) => ids.filter((id) => id !== action.id))
-  }
+    setChoices(ids => ids.includes(action.id) ? ids.filter(id => id !== action.id) : ids)
+  }, [])
+
+  const toggleRow = useCallback((id: string) => {
+    setChoices(ids => ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id])
+  }, [])
+
+  // Rows share one stable event handler, reading only the latest committed draft.
+  const committedSave = useRef(save)
+  useLayoutEffect(() => { committedSave.current = save })
+  const saveRow = useCallback((action: Action) => committedSave.current(action), [])
 
   function save(action: Action) {
     if (!run) return
@@ -875,6 +889,10 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       dispatch(setNotice('Правки сохранены.'))
     })
   }
+  // Put the restored meeting in the picker immediately to reserve its final space.
+  const pickerItems = run && context?.services?.listMeetings && !meetings.length
+    ? [{ runId: run.runId, title: run.meetingTitle || 'Встреча без названия', meetingDate: run.meetingDate }]
+    : meetings
   const showBoard = context?.embedded && run?.actions.some(action => action.taskId)
   const showPublish = !showBoard || (canEdit && run?.actions.some(action => !action.taskId))
   const selected = choices.filter(
@@ -946,7 +964,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                 Новая встреча
               </Button>
             )}
-            {!restoring && meetings.length > 0 && (
+            {!restoring && pickerItems.length > 0 && (
               <Select
                 className="protocol-picker"
                 label="Сохранённые встречи"
@@ -955,7 +973,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                 onChange={openMeeting}
                 options={[
                   { value: '', label: 'Новая расшифровка…' },
-                  ...meetings.map((m) => ({
+                  ...pickerItems.map((m) => ({
                     value: m.runId,
                     label: m.title + ' (' + formatMeetingDate(m.meetingDate) + ')',
                   })),
@@ -1152,7 +1170,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
               </FormPanel>
             )}
             <aside className="protocol-guide" aria-label="Справка и недавние встречи">
-              {!restoring && meetings.length > 0 && (
+              {!restoring && pickerItems.length > 0 && (
                 <PanelCard className="protocol-guide-card">
                   <SectionHead className="protocol-section-head">
                     <h2>Недавние встречи</h2>
@@ -1224,33 +1242,15 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   source={sourceId === action.segmentId}
                   conflict={conflict}
                   selected={selected.includes(action.id)}
-                  change={(field, value) => change(action, field, value)}
-                  save={() => save(action)}
-                  openSource={
-                    context?.navigate
-                      ? () =>
-                          context.navigate!(
-                            `/sources/${encodeURIComponent(run.meetingId)}/segments/${encodeURIComponent(action.segmentId)}`,
-                          )
-                      : undefined
-                  }
-                  openRelatedTask={
-                    context?.navigate && action.relatedTask
-                      ? () =>
-                          context.navigate!(
-                            `/board/tasks/${encodeURIComponent(action.relatedTask!.id)}`,
-                          )
-                      : undefined
-                  }
+                  change={change}
+                  save={saveRow}
+                  select={toggleRow}
+                  navigate={context?.navigate}
+                  meetingId={run.meetingId}
                   relatedTaskHref={
                     action.relatedTask
                       ? `${board.replace(/\/$/, '')}/tasks/${encodeURIComponent(action.relatedTask.id)}`
                       : undefined
-                  }
-                  select={() =>
-                    setChoices((ids) =>
-                      ids.includes(action.id) ? ids.filter((id) => id !== action.id) : [...ids, action.id],
-                    )
                   }
                 />
               ))}

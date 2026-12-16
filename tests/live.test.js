@@ -1106,3 +1106,21 @@ test('deduplicates participants case-insensitively and auto-matches team account
   await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/team/members', expect.any(Object)))
   expect(screen.queryByLabelText('Аккаунт в команде')).toBeNull()
 })
+
+test('a direct draft stays editable while the optional picker resolves', async () => {
+  let finish
+  const list = new Promise(resolve => { finish = resolve })
+  fetch.mockImplementation(async path => {
+    if (path === '/api/runs/run1') return response(base)
+    throw Error(path)
+  })
+  render(React.createElement(LiveProtocol, { context: {
+    route: '/protocols/run1', embedded: true, auth: { role: 'owner' }, services: { listMeetings: () => list },
+  } }))
+  const field = await screen.findByDisplayValue(base.actions[0].title)
+  field.focus()
+  fireEvent.change(field, {target:{value:'Правки'}})
+  await act(async () => finish([{id:'meet1',runId:'run1',title:'Встреча',meetingDate:base.meetingDate}]))
+  expect(document.activeElement).toBe(field)
+  expect(field.value).toBe('Правки')
+})
