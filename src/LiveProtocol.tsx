@@ -10,7 +10,10 @@ import {
   TagInput,
   TextArea,
   TextField,
+  formatUtcOffset,
   getTimeZoneOptions,
+  timeZoneOffsetMinutes,
+  type ComboboxOption,
 } from '@replica/ui'
 import { memo, useCallback, useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
@@ -96,6 +99,29 @@ export type LiveProtocolProps = {
   boardUrl?: string
   aiParseEnabled?: boolean
   context?: ProtocolContext
+}
+
+const zoneOptionsCache = new Map<string, ComboboxOption[]>()
+
+function formatQuickZoneOption(zone: string, meetingDate: string): ComboboxOption {
+  const offset = timeZoneOffsetMinutes(zone, new Date(meetingDate + 'T12:00:00Z'))
+  const off = formatUtcOffset(offset)
+  const display = zone === 'Europe/Moscow' ? 'Москва' : zone.replace(/_/g, ' ')
+  return {
+    value: zone,
+    label: `${display} (${off})`,
+    keywords: [off, off.replace('−', '-'), zone.split('/').pop() ?? zone],
+  }
+}
+
+function loadCachedZoneOptions(meetingDate: string): ComboboxOption[] {
+  const cached = zoneOptionsCache.get(meetingDate)
+  if (cached) return cached
+  const options = getTimeZoneOptions(new Date(meetingDate + 'T12:00:00Z')).map((option) =>
+    option.value === 'Europe/Moscow' ? { ...option, label: option.label.replace('Europe/Moscow', 'Москва') } : option,
+  )
+  zoneOptionsCache.set(meetingDate, options)
+  return options
 }
 
 const initialDate = () => {
@@ -577,14 +603,51 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const [participants, setParticipants] = useState<string[]>([])
   const [meetingDate, setMeetingDate] = useState(initialDate)
   const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow')
+  const [zonesReadyDate, setZonesReadyDate] = useState<string | null>(() =>
+    zoneOptionsCache.has(meetingDate) ? meetingDate : null,
+  )
+  const hydrateZones = useCallback(() => {
+    if (zoneOptionsCache.has(meetingDate)) {
+      if (zonesReadyDate !== meetingDate) setZonesReadyDate(meetingDate)
+      return
+    }
+    loadCachedZoneOptions(meetingDate)
+    setZonesReadyDate(meetingDate)
+  }, [meetingDate, zonesReadyDate])
+  useEffect(() => {
+    if (restoring || run || !canEdit || zoneOptionsCache.has(meetingDate)) return
+    let cancelled = false
+    const warm = () => {
+      if (cancelled) return
+      loadCachedZoneOptions(meetingDate)
+      setZonesReadyDate(meetingDate)
+    }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(warm, { timeout: 600 })
+      return () => {
+        cancelled = true
+        win.cancelIdleCallback?.(id)
+      }
+    }
+    const timer = setTimeout(warm, 320)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [canEdit, meetingDate, restoring, run])
   const zones = useMemo(() => {
-    const options = getTimeZoneOptions(new Date(meetingDate + 'T12:00:00Z')).map(option =>
-      option.value === 'Europe/Moscow' ? { ...option, label: option.label.replace('Europe/Moscow', 'Москва') } : option
-    )
+    const options =
+      zonesReadyDate === meetingDate && zoneOptionsCache.has(meetingDate)
+        ? zoneOptionsCache.get(meetingDate)!
+        : [formatQuickZoneOption(zone, meetingDate)]
     return options.some((option) => option.value === zone)
       ? options
-      : [{ value: zone, label: zone }, ...options]
-  }, [meetingDate, zone])
+      : [formatQuickZoneOption(zone, meetingDate), ...options]
+  }, [meetingDate, zone, zonesReadyDate])
   const missing = !text.trim()
     ? 'Вставьте расшифровку встречи.'
     : !participants.length
@@ -1074,7 +1137,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   onValueChange={setText}
                   placeholder="Анна: Отправлю клиенту обновлённую смету к пятнице.&#10;Олег: Подготовлю макет баннеров, срок уточним завтра."
                 />
-                <div className="protocol-fields">
+                <div className="protocol-fields" onFocusCapture={hydrateZones} onPointerDownCapture={hydrateZones}>
                   <DatePicker
                     label="Дата встречи"
                     error={fieldErrors.meetingDate}

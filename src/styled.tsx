@@ -302,6 +302,13 @@ export const ActionCard = styled.article`
   padding: 20px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
   transition: ${transition(['border-color', 'box-shadow'], 'fast')};
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+
+  &:focus-within,
+  &:has([aria-expanded='true']) {
+    content-visibility: visible;
+  }
 
   & + & {
     margin-top: 16px;
