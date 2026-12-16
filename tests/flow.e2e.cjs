@@ -5,10 +5,19 @@ const assert = require('node:assert/strict')
 async function mockEditor(page) {
   const fixture = require('../fixtures/protocol_edge_cases.json')
   const sample = fixture.cases.find(item => item.id === 'self-commitment')
+  const second = fixture.cases.find(item => item.id === 'deadline-belongs-to-deliverable')
   const segment = sample.segments[0]
+  const secondSegment = { ...second.segments[0], id: 's2' }
   const assignee = 'Александра Константиновна Рождественская-Белозерская'
   const url = process.env.F2_EDITOR_URL || 'http://127.0.0.1:5174/'
   assert.equal(new URL(url).hostname, '127.0.0.1')
+  const pageErrors = []
+  page.on('pageerror', err => pageErrors.push(err))
+  let runState = null
+  let streamRequestId = null
+  let runRequestId = null
+  let savedPayload = null
+  let publishedPayload = null
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.route('**/src/dev.tsx*', route => route.fulfill({
     contentType: 'application/javascript',
@@ -20,13 +29,53 @@ async function mockEditor(page) {
   }))
   await page.route('**/api/**', route => {
     const req = route.request()
-    if (!req.url().endsWith('/runs') || req.method() !== 'POST') return route.abort()
-    return route.fulfill({ json: {
-      ...req.postDataJSON(), runId: 'draft', revision: 1, segments: sample.segments,
-      participants: [segment.speaker, assignee],
-      actions: [{ ...sample.expected.actions[0], assignee, id: 'a1', segmentId: segment.id, quote: segment.text }],
-      decisions: [], openQuestions: [],
-    } })
+    const pathname = new URL(req.url()).pathname
+    if (req.method() !== 'POST') return route.abort()
+    const body = req.postDataJSON()
+    if (pathname.endsWith('/runs/stream')) {
+      streamRequestId = body.requestId
+      return route.fulfill({ status: 404, json: { error: 'not_found' } })
+    }
+    if (pathname.endsWith('/runs')) {
+      runRequestId = body.requestId
+      runState = {
+        ...body, runId: 'draft', meetingId: 'm1', sourceRevisionId: 'sr1', revision: 1,
+        segments: [segment, secondSegment],
+        participants: [segment.speaker, assignee, second.expected.actions[0].assignee],
+        actions: [
+          { ...sample.expected.actions[0], assignee, id: 'a1', segmentId: segment.id, quote: segment.text, taskId: null },
+          { ...second.expected.actions[0], id: 'a2', segmentId: secondSegment.id, quote: secondSegment.text, taskId: null },
+        ],
+        decisions: [], openQuestions: [],
+      }
+      return route.fulfill({ json: runState })
+    }
+    if (pathname.endsWith('/runs/draft/answer') && runState) {
+      assert.equal(body.expectedRevision, runState.revision)
+      savedPayload = body
+      runState = {
+        ...runState,
+        revision: runState.revision + 1,
+        actions: runState.actions.map(action => action.id === body.actionId
+          ? { ...action, title: body.title, assignee: body.assignee, dueDate: body.dueDate }
+          : action),
+      }
+      return route.fulfill({ json: runState })
+    }
+    if (pathname.endsWith('/runs/draft/publish') && runState) {
+      assert.equal(body.expectedRevision, runState.revision)
+      publishedPayload = body
+      const publishedIds = new Set(body.proposalIds)
+      runState = {
+        ...runState,
+        revision: runState.revision + 1,
+        actions: runState.actions.map(action => publishedIds.has(action.id)
+          ? { ...action, taskId: 'task-' + action.id }
+          : action),
+      }
+      return route.fulfill({ json: { run: runState, taskIds: body.proposalIds.map(id => 'task-' + id) } })
+    }
+    return route.abort()
   })
   await page.goto(url)
   const text = page.getByLabel('Расшифровка', { exact: true })
@@ -37,17 +86,17 @@ async function mockEditor(page) {
   assert.equal(await text.evaluate(el => getComputedStyle(el).resize), 'none')
   await page.getByRole('button', { name: 'Загрузить аудио' }).press('Enter')
   assert.equal(await page.locator('body').getAttribute('data-path'), '/meetings?source=audio')
-  async function checkCalendar(label) {
+  async function checkCalendar(label, scope = page) {
     for (const width of [320, 390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       assert.equal(await page.locator('input[type=date],select').count(), 0)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label + width)
       if (label === 'Срок') {
-        const name = page.getByRole('combobox', { name: /Исполнитель/ }).getByText(assignee, { exact: true })
+        const name = scope.getByRole('combobox', { name: /Исполнитель/ }).getByText(assignee, { exact: true })
         assert.ok(await name.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
           'Assignee name should wrap without clipping at ' + width)
       }
-      const trigger = page.getByLabel(label, { exact: true })
+      const trigger = scope.getByLabel(label, { exact: true })
       await trigger.press('Enter')
       const dialog = page.getByRole('dialog')
       const box = await dialog.boundingBox()
@@ -61,9 +110,48 @@ async function mockEditor(page) {
   await page.getByLabel('Участники').fill(segment.speaker)
   await page.getByLabel('Участники').press('Enter')
   await page.getByRole('button', { name: 'Создать черновик' }).click()
-  await page.getByRole('article').waitFor()
-  await checkCalendar('Срок')
-  console.log('Mock editor and draft passed at 320–1440px')
+  const firstCard = page.getByRole('article', { name: sample.expected.actions[0].title, exact: true })
+  const secondCard = page.getByRole('article', { name: second.expected.actions[0].title, exact: true })
+  await firstCard.waitFor()
+  await secondCard.waitFor()
+  assert.equal(await page.getByRole('article').count(), 2)
+  assert.ok(streamRequestId, 'Expected /runs/stream probe before fallback')
+  assert.equal(runRequestId, streamRequestId)
+  await checkCalendar('Срок', firstCard)
+
+  // Edit a sibling draft (leave unsaved), then save and publish the first row.
+  const unsavedTitle = 'Уточнить у Анны готовность макета к релизу'
+  const editedTitle = 'Отправить обновлённую смету'
+  await secondCard.getByLabel('Формулировка', { exact: true }).fill(unsavedTitle)
+  assert.equal(await secondCard.getByRole('status').textContent(), 'Есть несохранённые правки')
+  await firstCard.getByLabel('Формулировка', { exact: true }).fill(editedTitle)
+  await firstCard.getByRole('button', { name: 'Сохранить правки' }).click()
+  await page.getByText('Правки сохранены.').waitFor()
+  assert.equal(savedPayload.actionId, 'a1')
+  assert.equal(savedPayload.expectedRevision, 1)
+  assert.equal(savedPayload.title, editedTitle)
+  assert.equal(savedPayload.assignee, assignee)
+  const savedFirstCard = page.getByRole('article', { name: editedTitle, exact: true })
+  await savedFirstCard.waitFor()
+  assert.equal(await savedFirstCard.getByRole('status').textContent(), 'Готово к публикации')
+  assert.equal(await secondCard.getByLabel('Формулировка', { exact: true }).inputValue(), unsavedTitle)
+  assert.equal(await secondCard.getByRole('status').textContent(), 'Есть несохранённые правки')
+
+  await savedFirstCard.getByRole('checkbox', { name: 'Выбрать к публикации' }).click()
+  await page.getByRole('button', { name: 'Опубликовать выбранные' }).click()
+  await page.getByText('Выбранные поручения опубликованы.').waitFor()
+  assert.equal(publishedPayload.expectedRevision, 2)
+  assert.deepEqual(publishedPayload.proposalIds, ['a1'])
+  assert.equal(await savedFirstCard.getAttribute('data-published'), 'true')
+  assert.equal(await savedFirstCard.getByRole('status').textContent(), 'Опубликовано')
+  assert.equal(await savedFirstCard.getByLabel('Формулировка', { exact: true }).isDisabled(), true)
+  assert.equal(await secondCard.getAttribute('data-published'), null)
+  assert.equal(await secondCard.getByLabel('Формулировка', { exact: true }).inputValue(), unsavedTitle)
+  assert.equal(await secondCard.getByRole('status').textContent(), 'Есть несохранённые правки')
+  assert.equal(await secondCard.getByRole('button', { name: 'Сохранить правки' }).isEnabled(), true)
+  assert.equal(runState.actions.find(action => action.id === 'a2').taskId, null)
+  assert.deepEqual(pageErrors, [])
+  console.log('Mock editor, draft save, publish and sibling preservation passed at 320–1440px')
 }
 
 async function test() {
