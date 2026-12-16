@@ -76,7 +76,7 @@ export const protocolGlobalStyles = css`
   }
   .replica-protocol h1 {
     margin: 0;
-    font-size: clamp(30px, 4vw, 44px);
+    font-size: var(--replica-page-title, clamp(26px, 2.5vw, 32px));
     font-weight: 700;
     letter-spacing: -0.045em;
     line-height: 1.12;

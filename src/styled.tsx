@@ -138,7 +138,8 @@ const HeroWaveBar = styled.i`
   border-radius: 99px;
   background: currentColor;
   transform-origin: center;
-  animation: ${protocolWave} 3.4s ease-in-out infinite;
+  animation: ${protocolWave} 1.8s ease-in-out 1;
+  @media (prefers-reduced-motion: reduce) { animation: none; }
 `
 
 export function HeroWave() {
@@ -237,7 +238,8 @@ export const StartGrid = styled.div`
   grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.8fr);
   gap: 20px;
   align-items: start;
-  animation: ${protocolFadeIn} ${motion.base} ${motion.easing} backwards;
+  animation: ${protocolFadeIn} ${motion.route} ${motion.easing} backwards;
+  .rs-stage & { animation: none; }
 
   @container protocol (max-width: 840px) {
     grid-template-columns: minmax(0, 1fr);
@@ -284,7 +286,8 @@ export const ProtocolLayout = styled.div`
   grid-template-columns: minmax(0, 1.85fr) minmax(270px, 1fr);
   gap: 20px;
   align-items: start;
-  animation: ${protocolFadeIn} ${motion.base} ${motion.easing} backwards;
+  animation: ${protocolFadeIn} ${motion.route} ${motion.easing} backwards;
+  .rs-stage & { animation: none; }
 
   @container protocol (max-width: 800px) {
     grid-template-columns: minmax(0, 1fr);
@@ -295,8 +298,8 @@ export const ProtocolLayout = styled.div`
 export const ActionCard = styled.article`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #d5dfd4;
-  border-radius: 15px;
-  padding: 24px;
+  border-radius: 16px;
+  padding: 20px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
   transition: ${transition(['border-color', 'box-shadow'], 'fast')};
 
@@ -350,8 +353,8 @@ export const ActionCard = styled.article`
 export const SidebarNoteCard = styled.div`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #d5dfd4;
-  border-radius: 15px;
-  padding: 24px;
+  border-radius: 16px;
+  padding: 20px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
   display: grid;
   gap: 12px;
@@ -476,8 +479,8 @@ const SkeletonCol = styled.div`
 const SkeletonCard = styled.div`
   background: ${({ theme }) => resolveTheme(theme).surface};
   border: 1px solid #dde5dc;
-  border-radius: 15px;
-  padding: 24px;
+  border-radius: 16px;
+  padding: 20px;
   display: grid;
   gap: 12px;
 `
