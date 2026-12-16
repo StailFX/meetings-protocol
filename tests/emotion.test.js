@@ -51,4 +51,27 @@ describe('Emotion theme, cache isolation, and styled rendering', () => {
     expect(cssText).toContain('.protocol-publish-bar, .protocol-nav) > :is(button, a)')
     expect(cssText).toContain(".protocol-picker [role='combobox'] > span:first-of-type")
   })
+
+  test('ProtocolEmotionProvider reuses a singleton browser cache across repeated mount/unmount cycles', () => {
+    document.head.querySelectorAll('style[data-emotion^="rp"]').forEach((node) => node.remove())
+    const counts = []
+    for (let i = 0; i < 4; i++) {
+      const view = render(
+        React.createElement(
+          ProtocolEmotionProvider,
+          null,
+          React.createElement(
+            HeroBanner,
+            { className: 'protocol-intro' },
+            React.createElement(PanelCard, { className: 'protocol-guide-card' }, `Цикл ${i}`),
+          ),
+        ),
+      )
+      counts.push(document.head.querySelectorAll('style[data-emotion="rp"]').length)
+      view.unmount()
+    }
+    expect(counts[0]).toBeGreaterThan(0)
+    expect(counts.every((n) => n === counts[0])).toBe(true)
+    expect(document.head.querySelectorAll('style[data-emotion="rp-global"]').length).toBe(0)
+  })
 })

@@ -41,8 +41,18 @@ export function resolveTheme(theme?: Partial<ProtocolTheme>): ProtocolTheme {
   return { ...protocolTheme, ...theme }
 }
 
+let browserProtocolCache: EmotionCache | undefined
+
 export function createProtocolEmotionCache(): EmotionCache {
   return createCache({ key: 'rp' })
+}
+
+function getDefaultProtocolCache(): EmotionCache {
+  if (typeof document === 'undefined') {
+    return createProtocolEmotionCache()
+  }
+  browserProtocolCache ??= createProtocolEmotionCache()
+  return browserProtocolCache
 }
 
 export const protocolGlobalStyles = css`
@@ -511,7 +521,7 @@ export function ProtocolEmotionProvider({
   children: ReactNode
   cache?: EmotionCache
 }) {
-  const activeCache = useMemo(() => cache ?? createProtocolEmotionCache(), [cache])
+  const activeCache = useMemo(() => cache ?? getDefaultProtocolCache(), [cache])
   return (
     <CacheProvider value={activeCache}>
       <ThemeProvider theme={protocolTheme}>
