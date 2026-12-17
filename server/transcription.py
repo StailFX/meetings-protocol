@@ -570,6 +570,7 @@ def build_router(store, owner, *, asr=None, audio_dir=None, start_dispatcher=Non
         return await run_in_threadpool(service.create, user, job_id, file, name, size, audio_format, duration)
 
     @router.get("")
+    @router.get("/jobs")
     def list_all(user=Depends(owner)):
         return {"jobs": service.list_jobs(user)}
 
