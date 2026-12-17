@@ -859,3 +859,62 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(archived.json()["archived"])
         types = [entry["type"] for entry in archived.json()["activity"]]
         self.assertEqual(types, ["created", "accepted", "status", "status", "edited", "archived"])
+
+    def test_sources_search_linked_decisions_segment_links_and_create_question(self):
+        # Add a decision to the run so linkedDecisions & segmentLinks cover all 3 entity types
+        dec = self.client.post(
+            f"{self.url}/decisions",
+            json={"requestId": "src-dec", "expectedRevision": 1, "text": "Выбрали подрядчика А", "segmentId": "s1"},
+        )
+        self.assertEqual(dec.status_code, 200, dec.text)
+        # Create a question directly from segment s1
+        q_res = self.client.post(
+            "/api/questions",
+            json={
+                "requestId": "src-q1",
+                "meetingId": self.run["meetingId"],
+                "meetingTitle": self.run["meetingTitle"],
+                "segmentId": "s1",
+                "quote": self.run["segments"][0]["text"],
+                "text": "Нужен ли запасной подрядчик?",
+            },
+        )
+        self.assertEqual(q_res.status_code, 200, q_res.text)
+        self.assertEqual(q_res.json()["status"], "open")
+        self.assertEqual(q_res.json()["source"]["segmentId"], "s1")
+
+        # Create a manual task from segment s2
+        t_res = self.client.post(
+            "/api/tasks",
+            json={
+                "requestId": "src-t2",
+                "actor": "Кира",
+                "title": "Обновить макет баннера",
+                "assignee": "Кира",
+                "meetingId": self.run["meetingId"],
+                "meetingTitle": self.run["meetingTitle"],
+                "segmentId": "s2",
+                "quote": self.run["segments"][1]["text"],
+            },
+        )
+        self.assertEqual(t_res.status_code, 200, t_res.text)
+
+        # GET /api/sources/{meetingId} includes linkedDecisions and segmentLinks
+        src = self.client.get(f"/api/sources/{self.run['meetingId']}")
+        self.assertEqual(src.status_code, 200, src.text)
+        payload = src.json()
+        self.assertEqual(len(payload["linkedDecisions"]), 1)
+        self.assertEqual(payload["linkedDecisions"][0]["text"], "Выбрали подрядчика А")
+        self.assertEqual(payload["segmentLinks"]["s1"], {"tasks": 0, "questions": 1, "decisions": 1})
+        self.assertEqual(payload["segmentLinks"]["s2"], {"tasks": 1, "questions": 0, "decisions": 0})
+
+        # Cross-meeting search finds matching segment
+        found = self.client.get("/api/sources/search", params={"q": "смету"})
+        self.assertEqual(found.status_code, 200, found.text)
+        results = found.json()["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["meetingId"], self.run["meetingId"])
+        self.assertEqual(results[0]["segmentId"], "s1")
+
+        # Empty search returns []
+        self.assertEqual(self.client.get("/api/sources/search", params={"q": "   "}).json()["results"], [])

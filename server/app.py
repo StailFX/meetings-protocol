@@ -179,6 +179,14 @@ class TaskUpdate(Revision):
     patch: TaskPatch
 
 
+class QuestionCreate(Command):
+    meetingId: Name
+    meetingTitle: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
+    quote: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] | None = None
+    text: Text
+
+
 class QuestionUpdate(Revision):
     status: Literal["open", "closed"]
 
@@ -1152,6 +1160,14 @@ def create_app(path=None):
             {"expectedRevision": expectedRevision, "requestId": requestId.strip()},
         )
 
+    @app.get("/api/sources/search")
+    def search_sources(q: str = "", limit: int = 40, member: Member = readers):
+        bounded = max(1, min(limit, 100))
+        return {
+            "query": q.strip(),
+            "results": store.search_sources(member.owner, q, limit=bounded),
+        }
+
     @app.get("/api/sources/{meeting_id}")
     def meeting_source(meeting_id: str, member: Member = readers):
         return store.get_source(member.owner, meeting_id)
@@ -1198,6 +1214,10 @@ def create_app(path=None):
     @app.get("/api/questions")
     def questions(member: Member = readers):
         return {"questions": store.list_items(member.owner, "questions")}
+
+    @app.post("/api/questions")
+    def create_question(command: QuestionCreate, member: Member = contributors):
+        return store.create_question(member.owner, command.model_dump(exclude_none=True))
 
     @app.post("/api/questions/{question_id}")
     def update_question(question_id: str, command: QuestionUpdate, member: Member = contributors):

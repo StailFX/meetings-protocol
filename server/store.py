@@ -627,6 +627,20 @@ class Store:
             ):
                 raise FlowError(404, "Реплика не найдена в этой встрече.")
             mid = run["meetingId"]
+            meeting_decisions = []
+            source_run = next(
+                (r for r in runs if r.get("runId") == run.get("runId")),
+                None,
+            ) or next((r for r in runs if r.get("meetingId") == mid), None)
+            if source_run:
+                for idx, d in enumerate(source_run.get("decisions") or []):
+                    meeting_decisions.append(
+                        {
+                            "id": d.get("id") or f"d-{idx}",
+                            "text": d.get("text", ""),
+                            "segmentId": d.get("segmentId", ""),
+                        }
+                    )
             tasks = [
                 _normalize_task(json.loads(row[0]))
                 for row in self.execute(
@@ -643,17 +657,38 @@ class Store:
                     (owner,),
                 )
             ]
+        meeting_tasks = [t for t in tasks if t.get("meetingId") == mid and not t.get("archived")]
+        meeting_questions = [q for q in questions if q.get("meetingId") == mid]
+        segment_links = {}
+        for t in meeting_tasks:
+            sid = t.get("segmentId") or (t.get("source") or {}).get("segmentId")
+            if sid:
+                entry = segment_links.setdefault(sid, {"tasks": 0, "questions": 0, "decisions": 0})
+                entry["tasks"] += 1
+        for q in meeting_questions:
+            sid = q.get("segmentId") or (q.get("source") or {}).get("segmentId")
+            if sid:
+                entry = segment_links.setdefault(sid, {"tasks": 0, "questions": 0, "decisions": 0})
+                entry["questions"] += 1
+        for d in meeting_decisions:
+            sid = d.get("segmentId")
+            if sid:
+                entry = segment_links.setdefault(sid, {"tasks": 0, "questions": 0, "decisions": 0})
+                entry["decisions"] += 1
         linked_tasks = [
             t
-            for t in tasks
-            if t.get("meetingId") == mid
-            and (segment_id is None or t.get("segmentId") == segment_id)
+            for t in meeting_tasks
+            if segment_id is None or t.get("segmentId") == segment_id
         ]
         linked_questions = [
             q
-            for q in questions
-            if q.get("meetingId") == mid
-            and (segment_id is None or q.get("segmentId") == segment_id)
+            for q in meeting_questions
+            if segment_id is None or q.get("segmentId") == segment_id
+        ]
+        linked_decisions = [
+            d
+            for d in meeting_decisions
+            if segment_id is None or d.get("segmentId") == segment_id
         ]
         return {
             "meeting": {
@@ -670,7 +705,114 @@ class Store:
             "segments": segments,
             "linkedTasks": linked_tasks,
             "linkedQuestions": linked_questions,
+            "linkedDecisions": linked_decisions,
+            "segmentLinks": segment_links,
         }
+
+    def search_sources(self, owner, query, limit=40):
+        needle = (query or "").strip().casefold()
+        if not needle:
+            return []
+        with closing(self.connect()) as db:
+            runs = [
+                json.loads(row[0])
+                for row in self.execute(
+                    db, "SELECT data FROM runs WHERE owner=?", (owner,)
+                )
+            ]
+            imported_list = imports.list_meetings(self, owner)
+            imported_by_id = {}
+            for summary in imported_list:
+                if summary.get("archived"):
+                    continue
+                rev = imports.find_revision(self, db, owner, summary["id"], None)
+                if rev:
+                    imported_by_id[summary["id"]] = rev
+
+        sources = []
+        seen_meetings = set()
+        for mid, saved in imported_by_id.items():
+            seen_meetings.add(mid)
+            sources.append(
+                {
+                    "meetingId": mid,
+                    "meetingTitle": saved.get("title") or f"Встреча {saved.get('meetingDate', '')}",
+                    "meetingDate": saved.get("meetingDate", ""),
+                    "segments": imports.source_segments(saved),
+                }
+            )
+        for run in runs:
+            mid = run.get("meetingId")
+            if not mid or mid in seen_meetings:
+                continue
+            seen_meetings.add(mid)
+            sources.append(
+                {
+                    "meetingId": mid,
+                    "meetingTitle": run.get("meetingTitle") or f"Встреча {run.get('meetingDate', '')}",
+                    "meetingDate": run.get("meetingDate", ""),
+                    "segments": run.get("segments", []),
+                }
+            )
+        sources.sort(key=lambda s: s.get("meetingDate", ""), reverse=True)
+        results = []
+        for src in sources:
+            for seg in src["segments"]:
+                text = seg.get("text") or ""
+                speaker = seg.get("speaker") or ""
+                if needle in text.casefold() or needle in speaker.casefold():
+                    item = {
+                        "meetingId": src["meetingId"],
+                        "meetingTitle": src["meetingTitle"],
+                        "meetingDate": src["meetingDate"],
+                        "segmentId": seg["id"],
+                        "speaker": speaker or None,
+                        "text": text,
+                    }
+                    if seg.get("startMs") is not None:
+                        item["startMs"] = seg["startMs"]
+                    if seg.get("endMs") is not None:
+                        item["endMs"] = seg["endMs"]
+                    results.append(item)
+                    if len(results) >= limit:
+                        return results
+        return results
+
+    def create_question(self, owner, body):
+        with self.transaction(owner) as db:
+            fingerprint, previous = self.receipt(db, owner, body, "question:create")
+            if previous is not None:
+                return previous
+            meeting_id = (body.get("meetingId") or "").strip() or "manual"
+            meeting_title = (body.get("meetingTitle") or "").strip() or (
+                "Встреча" if meeting_id == "manual" else f"Встреча {meeting_id[:8]}"
+            )
+            segment_id = (body.get("segmentId") or "").strip()
+            quote = (body.get("quote") or "").strip()
+            question = {
+                "id": uid(),
+                "meetingId": meeting_id,
+                "meetingTitle": meeting_title,
+                "text": body["text"],
+                "segmentId": segment_id,
+                "quote": quote,
+                "status": "open",
+                "revision": 1,
+            }
+            if meeting_id != "manual" and segment_id:
+                question["source"] = {"meetingId": meeting_id, "segmentId": segment_id}
+            normalized = _normalize_question(question)
+            self.execute(
+                db,
+                "INSERT INTO questions(id,owner,data) VALUES(?,?,?)",
+                (normalized["id"], owner, encode(normalized)),
+            )
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(normalized)),
+            )
+            return normalized
 
     def get_task(self, owner, task_id):
         with closing(self.connect()) as db:
