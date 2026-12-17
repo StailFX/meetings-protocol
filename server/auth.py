@@ -28,6 +28,7 @@ LEGACY_COOKIE = "replica_f2_session"
 TOKEN_RE = re.compile(r"[0-9a-fA-F]{64}")
 SESSION_TTL = 30 * 24 * 3600
 INVITE_TTL = 7 * 24 * 3600
+RESET_TTL = 60 * 60
 LOGIN_WINDOW = 15 * 60
 LOGIN_LIMIT = 5
 MIN_PASSWORD = 10
@@ -60,6 +61,13 @@ SCHEMA = [
         email TEXT, expires_at DOUBLE PRECISION NOT NULL, used_at DOUBLE PRECISION,
         created_by TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS invites_team ON invites(team_id)",
+    """CREATE TABLE IF NOT EXISTS password_resets(
+        id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        team_id TEXT NOT NULL REFERENCES teams(id),
+        created_by TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+        used_at DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS password_resets_user ON password_resets(user_id)",
     """CREATE TABLE IF NOT EXISTS auth_sessions(
         token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
         team_id TEXT NOT NULL REFERENCES teams(id), expires_at DOUBLE PRECISION NOT NULL,
@@ -72,10 +80,23 @@ SCHEMA = [
 LEGACY_TABLES = ("runs", "tasks", "questions", "agendas", "publications", "imported_revisions")
 
 
+def _ensure_column(db, table, column, definition):
+    if hasattr(db, "executescript"):
+        cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    else:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+
+
 def setup_schema(store, db):
     """Idempotent expand-only schema plus legacy owner -> team backfill."""
     for statement in SCHEMA:
         db.execute(statement)
+    _ensure_column(db, "invites", "id", "TEXT")
+    _ensure_column(db, "invites", "revoked_at", "DOUBLE PRECISION")
+    db.execute("UPDATE invites SET id=substr(token_hash, 1, 16) WHERE id IS NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS invites_id ON invites(team_id, id)")
     migrate_legacy_owners(store, db)
 
 
@@ -185,6 +206,36 @@ class RoleUpdate(BaseModel):
     role: Role
 
 
+class SwitchTeam(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    teamId: Name
+
+
+class TeamCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Name
+
+
+class TeamRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Name
+
+
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Name
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    currentPassword: Password
+    newPassword: Password
+
+
+class PasswordResetConfirm(EmailBody):
+    pass
+
+
 @dataclass(frozen=True)
 class Member:
     team_id: str
@@ -232,15 +283,75 @@ class Auth:
         return Member(team_id, role, user_id, email, name, team_name)
 
     def members(self, team_id):
+        with closing(self.store.connect()) as db:
+            rows = self.store.execute(
+                db,
+                "SELECT u.id,u.name,u.email,m.role,m.created_at FROM memberships m "
+                "JOIN users u ON u.id=m.user_id WHERE m.team_id=? ORDER BY m.created_at, u.id",
+                (team_id,),
+            ).fetchall()
+            items = [
+                {"id": r[0], "name": r[1], "email": r[2], "role": r[3], "joinedAt": iso(r[4])}
+                for r in rows
+            ]
+            counts = self.store.open_task_counts(db, team_id, items)
+        for item in items:
+            item["openTaskCount"] = counts.get(item["id"], 0)
+        return items
+
+    def user_teams(self, user_id):
         rows = self.read(
-            "SELECT u.id,u.name,u.email,m.role,m.created_at FROM memberships m "
-            "JOIN users u ON u.id=m.user_id WHERE m.team_id=? ORDER BY m.created_at, u.id",
+            "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+            "WHERE m.user_id=? ORDER BY m.created_at, t.id",
+            (user_id,),
+        )
+        return [{"id": r[0], "name": r[1], "role": r[2]} for r in rows]
+
+    def invites(self, team_id):
+        now = time.time()
+        rows = self.read(
+            "SELECT i.id,i.role,i.email,i.expires_at,i.used_at,i.revoked_at,i.created_at,u.name "
+            "FROM invites i LEFT JOIN users u ON u.id=i.created_by "
+            "WHERE i.team_id=? ORDER BY i.created_at DESC, i.id DESC",
             (team_id,),
         )
-        return [
-            {"id": r[0], "name": r[1], "email": r[2], "role": r[3], "joinedAt": iso(r[4])}
-            for r in rows
-        ]
+        items = []
+        for inv_id, role, email, expires_at, used_at, revoked_at, created_at, creator_name in rows:
+            if used_at is not None:
+                status = "used"
+            elif revoked_at is not None:
+                status = "revoked"
+            elif expires_at <= now:
+                status = "expired"
+            else:
+                status = "active"
+            items.append(
+                {
+                    "id": inv_id,
+                    "role": role,
+                    "email": email,
+                    "status": status,
+                    "createdAt": iso(created_at),
+                    "expiresAt": iso(expires_at),
+                    "usedAt": iso(used_at) if used_at is not None else None,
+                    "revokedAt": iso(revoked_at) if revoked_at is not None else None,
+                    "createdByName": creator_name,
+                }
+            )
+        return items
+
+    def invite_url(self, token):
+        return f"{self.invite_base.rstrip('/')}/{token}" if self.invite_base else f"/invite/{token}"
+
+    def reset_url(self, token):
+        if self.invite_base:
+            base = re.sub(r"/invite/?$", "", self.invite_base.rstrip("/"))
+            return f"{base}/reset-password/{token}"
+        return f"/reset-password/{token}"
+
+    def revoke_request_sessions(self, db, request):
+        for token in request_tokens(request):
+            self.store.execute(db, "DELETE FROM auth_sessions WHERE token_hash=?", (digest(token),))
 
     def client_ip(self, request):
         if self.trust_proxy and request.headers.get("x-real-ip"):
@@ -302,7 +413,8 @@ class Auth:
         )
 
     def session_payload(self, member, token=None):
-        payload = me_payload(member)
+        teams = self.user_teams(member.user_id) if (not member.legacy and member.user_id) else None
+        payload = me_payload(member, teams=teams)
         if token is not None:
             payload["sessionToken"] = token
         return payload
@@ -343,7 +455,7 @@ def team_auth(request: Request) -> Auth:
     return auth
 
 
-def me_payload(member):
+def me_payload(member, teams=None):
     if member.legacy:
         return {
             "mode": "legacy",
@@ -352,13 +464,16 @@ def me_payload(member):
             "role": member.role,
             "permissions": PERMISSIONS[member.role],
         }
-    return {
+    payload = {
         "mode": "team",
         "user": {"id": member.user_id, "email": member.email, "name": member.name},
         "team": {"id": member.team_id, "name": member.team_name},
         "role": member.role,
         "permissions": PERMISSIONS[member.role],
     }
+    if teams is not None:
+        payload["teams"] = teams
+    return payload
 
 
 def check_password(password):
@@ -445,8 +560,223 @@ def logout(request: Request, response: Response, auth: Auth = Depends(team_auth)
 
 
 @router.get("/api/auth/me")
-def me(member: Member = Depends(current_member)):
-    return me_payload(member)
+def me(request: Request, member: Member = Depends(current_member)):
+    auth: Auth = request.app.state.auth
+    teams = auth.user_teams(member.user_id) if (not member.legacy and member.user_id) else None
+    return me_payload(member, teams=teams)
+
+
+@router.get("/api/auth/teams")
+def list_user_teams(
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    return {"teams": auth.user_teams(member.user_id), "activeTeamId": member.team_id}
+
+
+@router.post("/api/auth/switch-team")
+def switch_team(
+    body: SwitchTeam,
+    request: Request,
+    response: Response,
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    rows = auth.read(
+        "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+        "WHERE m.user_id=? AND m.team_id=?",
+        (member.user_id, body.teamId),
+    )
+    if not rows:
+        raise FlowError(403, "Вы не состоите в этой команде.", code="no_team")
+    team_id, team_name, role = rows[0]
+    with auth.store.transaction("auth:session:" + member.user_id) as db:
+        auth.revoke_request_sessions(db, request)
+        token = auth.open_session(db, member.user_id, team_id)
+    auth.set_cookie(response, token)
+    next_member = Member(team_id, role, member.user_id, member.email, member.name, team_name)
+    return auth.session_payload(next_member, token)
+
+
+@router.post("/api/teams")
+def create_team(
+    body: TeamCreate,
+    request: Request,
+    response: Response,
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    now = time.time()
+    team_id = "team:" + uid()
+    with auth.store.transaction("auth:accounts") as db:
+        ex = auth.store.execute
+        ex(db, "INSERT INTO teams(id,name,created_at) VALUES(?,?,?)", (team_id, body.name, now))
+        ex(
+            db,
+            "INSERT INTO memberships(team_id,user_id,role,created_at) VALUES(?,?,?,?)",
+            (team_id, member.user_id, "owner", now),
+        )
+        auth.revoke_request_sessions(db, request)
+        token = auth.open_session(db, member.user_id, team_id)
+    auth.set_cookie(response, token)
+    next_member = Member(team_id, "owner", member.user_id, member.email, member.name, body.name)
+    return auth.session_payload(next_member, token)
+
+
+@router.patch("/api/team")
+def rename_team(
+    body: TeamRename,
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    with auth.store.transaction("auth:team:" + member.team_id) as db:
+        auth.store.execute(db, "UPDATE teams SET name=? WHERE id=?", (body.name, member.team_id))
+    updated = Member(member.team_id, member.role, member.user_id, member.email, member.name, body.name)
+    return auth.session_payload(updated)
+
+
+@router.patch("/api/auth/profile")
+def update_profile(
+    body: ProfileUpdate,
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    team_ids = [t["id"] for t in auth.user_teams(member.user_id)]
+    with auth.store.transaction("auth:profile:" + member.user_id) as db:
+        auth.store.execute(db, "UPDATE users SET name=? WHERE id=?", (body.name, member.user_id))
+        synced_tasks = auth.store.sync_user_name(db, member.user_id, body.name, team_ids)
+    updated = Member(member.team_id, member.role, member.user_id, member.email, body.name, member.team_name)
+    payload = auth.session_payload(updated)
+    payload["syncedTasks"] = synced_tasks
+    return payload
+
+
+@router.post("/api/auth/password")
+def change_password(
+    body: PasswordChange,
+    request: Request,
+    response: Response,
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    rows = auth.read("SELECT password_hash FROM users WHERE id=?", (member.user_id,))
+    if not rows or not verify_password(body.currentPassword, rows[0][0]):
+        raise FlowError(401, "Неверный текущий пароль.", code="bad_credentials")
+    check_password(body.newPassword)
+    password_hash = hash_password(body.newPassword)
+    with auth.store.transaction("auth:session:" + member.user_id) as db:
+        ex = auth.store.execute
+        ex(db, "UPDATE users SET password_hash=? WHERE id=?", (password_hash, member.user_id))
+        ex(db, "DELETE FROM auth_sessions WHERE user_id=?", (member.user_id,))
+        token = auth.open_session(db, member.user_id, member.team_id)
+    auth.set_cookie(response, token)
+    return auth.session_payload(member, token)
+
+
+def load_password_reset(store, db, token_hash):
+    row = store.execute(
+        db,
+        "SELECT r.id,r.user_id,r.team_id,r.expires_at,r.used_at,u.email,u.name "
+        "FROM password_resets r JOIN users u ON u.id=r.user_id WHERE r.token_hash=?",
+        (token_hash,),
+    ).fetchone()
+    if not row:
+        raise FlowError(404, "Ссылка для сброса пароля не найдена.", code="reset_invalid")
+    if row[4] is not None:
+        raise FlowError(409, "Ссылка для сброса пароля уже использована.", code="reset_used")
+    if row[3] <= time.time():
+        raise FlowError(410, "Срок действия ссылки для сброса пароля истёк.", code="reset_expired")
+    return row
+
+
+@router.post("/api/team/members/{user_id}/password-reset")
+def create_password_reset(
+    user_id: str,
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    token = secrets.token_hex(32)
+    reset_id = uid()
+    now = time.time()
+    expires_at = now + RESET_TTL
+    with auth.store.transaction("auth:team:" + member.team_id) as db:
+        ex = auth.store.execute
+        role = target_role(auth.store, db, member.team_id, user_id)
+        if role == "owner" and user_id != member.user_id:
+            raise FlowError(403, "Нельзя сбросить пароль другого владельца.", code="forbidden")
+        user_row = ex(db, "SELECT email,name FROM users WHERE id=?", (user_id,)).fetchone()
+        if not user_row:
+            raise FlowError(404, "Участник не найден.", code="member_not_found")
+        target_email, target_name = user_row
+        ex(
+            db,
+            "UPDATE password_resets SET used_at=? WHERE user_id=? AND team_id=? AND used_at IS NULL",
+            (now, user_id, member.team_id),
+        )
+        ex(
+            db,
+            "INSERT INTO password_resets(id,token_hash,user_id,team_id,created_by,expires_at,used_at,created_at) "
+            "VALUES(?,?,?,?,?,?,NULL,?)",
+            (reset_id, digest(token), user_id, member.team_id, member.user_id, expires_at, now),
+        )
+    return {
+        "id": reset_id,
+        "resetUrl": auth.reset_url(token),
+        "token": token,
+        "email": target_email,
+        "userName": target_name,
+        "expiresAt": iso(expires_at),
+    }
+
+
+@router.post("/api/auth/reset-password/{token}")
+def confirm_password_reset(
+    token: str,
+    body: PasswordResetConfirm,
+    request: Request,
+    response: Response,
+    auth: Auth = Depends(team_auth),
+):
+    if not TOKEN_RE.fullmatch(token):
+        raise FlowError(404, "Ссылка для сброса пароля не найдена.", code="reset_invalid")
+    attempt_key = auth.claim_attempt(body.email, auth.client_ip(request))
+    token_hash = digest(token)
+    with closing(auth.store.connect()) as db:
+        _, _, _, _, _, target_email, _ = load_password_reset(auth.store, db, token_hash)
+    if target_email != body.email:
+        raise FlowError(403, "Ссылка для сброса выписана на другой email.", code="reset_email_mismatch")
+    check_password(body.password)
+    password_hash = hash_password(body.password)
+    now = time.time()
+    with auth.store.transaction("auth:accounts") as db:
+        ex = auth.store.execute
+        _, user_id, team_id, _, _, email, name = load_password_reset(auth.store, db, token_hash)
+        used = ex(
+            db,
+            "UPDATE password_resets SET used_at=? WHERE token_hash=? AND used_at IS NULL",
+            (now, token_hash),
+        )
+        if used.rowcount != 1:
+            raise FlowError(409, "Ссылка для сброса пароля уже использована.", code="reset_used")
+        ex(db, "UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
+        ex(db, "DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+        memberships = ex(
+            db,
+            "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+            "WHERE m.user_id=? ORDER BY m.created_at, t.id",
+            (user_id,),
+        ).fetchall()
+        chosen = next((r for r in memberships if r[0] == team_id), memberships[0] if memberships else None)
+        if not chosen:
+            raise FlowError(403, "Вы не состоите ни в одной команде.", code="no_team")
+        chosen_team_id, chosen_team_name, chosen_role = chosen
+        session = auth.open_session(db, user_id, chosen_team_id)
+    auth.clear_attempts(attempt_key)
+    auth.set_cookie(response, session)
+    return auth.session_payload(
+        Member(chosen_team_id, chosen_role, user_id, email, name, chosen_team_name),
+        session,
+    )
 
 
 @router.get("/api/team/members")
@@ -458,6 +788,14 @@ def list_members(member: Member = Depends(current_member), auth: Auth = Depends(
     return {"members": members}
 
 
+@router.get("/api/team/invites")
+def list_invites(
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    return {"invites": auth.invites(member.team_id)}
+
+
 @router.post("/api/team/invites")
 def create_invite(
     body: InviteCreate,
@@ -465,36 +803,116 @@ def create_invite(
     auth: Auth = Depends(team_auth),
 ):
     token = secrets.token_hex(32)
+    invite_id = uid()
     now = time.time()
+    expires_at = now + INVITE_TTL
     with auth.store.transaction("auth:team:" + member.team_id) as db:
         auth.store.execute(
             db,
-            "INSERT INTO invites(token_hash,team_id,role,email,expires_at,used_at,created_by,created_at) "
-            "VALUES(?,?,?,?,?,NULL,?,?)",
-            (digest(token), member.team_id, body.role, body.email, now + INVITE_TTL, member.user_id, now),
+            "INSERT INTO invites(id,token_hash,team_id,role,email,expires_at,used_at,revoked_at,created_by,created_at) "
+            "VALUES(?,?,?,?,?,?,NULL,NULL,?,?)",
+            (invite_id, digest(token), member.team_id, body.role, body.email, expires_at, member.user_id, now),
         )
-    base = auth.invite_base or "/invite/"
     return {
-        "inviteUrl": f"{base.rstrip('/')}/{token}" if auth.invite_base else f"/invite/{token}",
+        "id": invite_id,
+        "inviteUrl": auth.invite_url(token),
         "token": token,
         "role": body.role,
         "email": body.email,
-        "expiresAt": iso(now + INVITE_TTL),
+        "status": "active",
+        "createdAt": iso(now),
+        "expiresAt": iso(expires_at),
+    }
+
+
+@router.delete("/api/team/invites/{invite_id}")
+def revoke_invite(
+    invite_id: str,
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    now = time.time()
+    with auth.store.transaction("auth:team:" + member.team_id) as db:
+        ex = auth.store.execute
+        row = ex(
+            db,
+            "SELECT used_at,revoked_at FROM invites WHERE team_id=? AND id=?",
+            (member.team_id, invite_id),
+        ).fetchone()
+        if not row:
+            raise FlowError(404, "Приглашение не найдено.", code="invite_not_found")
+        if row[0] is not None:
+            raise FlowError(409, "Использованное приглашение нельзя отозвать.", code="invite_used")
+        if row[1] is None:
+            ex(
+                db,
+                "UPDATE invites SET revoked_at=? WHERE team_id=? AND id=? AND used_at IS NULL",
+                (now, member.team_id, invite_id),
+            )
+    return {"invites": auth.invites(member.team_id)}
+
+
+@router.post("/api/team/invites/{invite_id}/reissue")
+def reissue_invite(
+    invite_id: str,
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    token = secrets.token_hex(32)
+    new_id = uid()
+    now = time.time()
+    expires_at = now + INVITE_TTL
+    with auth.store.transaction("auth:team:" + member.team_id) as db:
+        ex = auth.store.execute
+        row = ex(
+            db,
+            "SELECT role,email,used_at,revoked_at FROM invites WHERE team_id=? AND id=?",
+            (member.team_id, invite_id),
+        ).fetchone()
+        if not row:
+            raise FlowError(404, "Приглашение не найдено.", code="invite_not_found")
+        role, email, used_at, revoked_at = row
+        if used_at is not None:
+            raise FlowError(409, "Приглашение уже использовано.", code="invite_used")
+        if revoked_at is None:
+            ex(
+                db,
+                "UPDATE invites SET revoked_at=? WHERE team_id=? AND id=? AND used_at IS NULL",
+                (now, member.team_id, invite_id),
+            )
+        ex(
+            db,
+            "INSERT INTO invites(id,token_hash,team_id,role,email,expires_at,used_at,revoked_at,created_by,created_at) "
+            "VALUES(?,?,?,?,?,?,NULL,NULL,?,?)",
+            (new_id, digest(token), member.team_id, role, email, expires_at, member.user_id, now),
+        )
+    return {
+        "id": new_id,
+        "inviteUrl": auth.invite_url(token),
+        "token": token,
+        "role": role,
+        "email": email,
+        "status": "active",
+        "createdAt": iso(now),
+        "expiresAt": iso(expires_at),
+        "invites": auth.invites(member.team_id),
     }
 
 
 def load_invite(store, db, token_hash):
     row = store.execute(
-        db, "SELECT team_id,role,email,expires_at,used_at FROM invites WHERE token_hash=?",
+        db, "SELECT team_id,role,email,expires_at,used_at,revoked_at FROM invites WHERE token_hash=?",
         (token_hash,),
     ).fetchone()
     if not row:
         raise FlowError(404, "Приглашение не найдено.", code="invite_invalid")
     if row[4] is not None:
         raise FlowError(409, "Приглашение уже использовано.", code="invite_used")
+    if row[5] is not None:
+        raise FlowError(410, "Приглашение отозвано.", code="invite_revoked")
     if row[3] <= time.time():
         raise FlowError(410, "Срок действия приглашения истёк.", code="invite_expired")
-    return row
+    return row[:5]
 
 
 @router.post("/api/invites/{token}/accept")
@@ -538,7 +956,7 @@ def accept_invite(
         ).fetchone():
             raise FlowError(409, "Вы уже состоите в этой команде.", code="already_member")
         used = ex(
-            db, "UPDATE invites SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now, token_hash)
+            db, "UPDATE invites SET used_at=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL", (now, token_hash)
         )
         if used.rowcount != 1:
             raise FlowError(409, "Приглашение уже использовано.", code="invite_used")
@@ -588,17 +1006,39 @@ def change_role(
 @router.delete("/api/team/members/{user_id}")
 def remove_member(
     user_id: str,
+    reassignToUserId: str | None = None,
     member: Member = Depends(require_role("owner")),
     auth: Auth = Depends(team_auth),
 ):
+    reassigned_tasks = 0
     with auth.store.transaction("auth:team:" + member.team_id) as db:
+        ex = auth.store.execute
         role = target_role(auth.store, db, member.team_id, user_id)
         if role == "owner" and owners_left(auth.store, db, member.team_id) <= 1:
             raise FlowError(409, "В команде должен остаться хотя бы один владелец.", code="last_owner")
-        auth.store.execute(
-            db, "DELETE FROM memberships WHERE team_id=? AND user_id=?", (member.team_id, user_id)
-        )
-        auth.store.execute(
-            db, "DELETE FROM auth_sessions WHERE team_id=? AND user_id=?", (member.team_id, user_id)
-        )
-    return {"members": auth.members(member.team_id)}
+        if reassignToUserId is not None:
+            if reassignToUserId == user_id:
+                raise FlowError(
+                    422,
+                    "Выберите другого участника для переназначения поручений.",
+                    code="invalid_reassignment",
+                )
+            dest_role = target_role(auth.store, db, member.team_id, reassignToUserId)
+            if dest_role not in CONTRIBUTORS:
+                raise FlowError(
+                    422,
+                    "Наблюдателю нельзя назначить поручение.",
+                    code="invalid_reassignment",
+                )
+            from_row = ex(db, "SELECT name FROM users WHERE id=?", (user_id,)).fetchone()
+            dest_row = ex(db, "SELECT name FROM users WHERE id=?", (reassignToUserId,)).fetchone()
+            if from_row and dest_row:
+                reassigned_tasks = auth.store.reassign_member_open_tasks(
+                    db,
+                    member.team_id,
+                    {"id": user_id, "name": from_row[0]},
+                    {"id": reassignToUserId, "name": dest_row[0]},
+                )
+        ex(db, "DELETE FROM memberships WHERE team_id=? AND user_id=?", (member.team_id, user_id))
+        ex(db, "DELETE FROM auth_sessions WHERE team_id=? AND user_id=?", (member.team_id, user_id))
+    return {"members": auth.members(member.team_id), "reassignedTasks": reassigned_tasks}

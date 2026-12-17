@@ -596,6 +596,298 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(run.status_code, 200, run.text)
         self.assertEqual(self.client(app).get("/api/tasks").status_code, 401)
 
+    # ---- step 1: multi-team, invites CRUD, profile/password/reset, reassignment ----
+    def test_multi_team_switch_and_create(self):
+        app = self.make_app()
+        client, first = self.register(app, name="Ольга", team="Команда А")
+        self.assertEqual(
+            first["teams"],
+            [{"id": first["team"]["id"], "name": "Команда А", "role": "owner"}],
+        )
+        task_a = self.published_task(client, assignee="Ольга", request="mt-a")
+        self.assertEqual(len(client.get("/api/tasks").json()["tasks"]), 1)
+
+        old_token = first["sessionToken"]
+        created = client.post("/api/teams", json={"name": "Команда Б"})
+        self.assertEqual(created.status_code, 200, created.text)
+        second = created.json()
+        self.assertEqual((second["team"]["name"], second["role"]), ("Команда Б", "owner"))
+        self.assertNotEqual(second["team"]["id"], first["team"]["id"])
+        self.assertNotEqual(second["sessionToken"], old_token)
+        self.assertEqual(len(second["teams"]), 2)
+        # Old token was revoked on team creation / switch.
+        self.assertEqual(
+            self.client(app).get("/api/auth/me", headers={"X-Replica-Session": old_token}).status_code,
+            401,
+        )
+        # New team is isolated from Команда А tasks.
+        self.assertEqual(client.get("/api/tasks").json()["tasks"], [])
+
+        teams_resp = client.get("/api/auth/teams")
+        self.assertEqual(teams_resp.status_code, 200, teams_resp.text)
+        self.assertEqual(teams_resp.json()["activeTeamId"], second["team"]["id"])
+        self.assertEqual([t["name"] for t in teams_resp.json()["teams"]], ["Команда А", "Команда Б"])
+
+        # Switch back to Команда А.
+        second_token = second["sessionToken"]
+        switched = client.post("/api/auth/switch-team", json={"teamId": first["team"]["id"]})
+        self.assertEqual(switched.status_code, 200, switched.text)
+        self.assertEqual(switched.json()["team"]["id"], first["team"]["id"])
+        self.assertEqual(
+            self.client(app).get("/api/auth/me", headers={"X-Replica-Session": second_token}).status_code,
+            401,
+        )
+        self.assertEqual([t["id"] for t in client.get("/api/tasks").json()["tasks"]], [task_a["id"]])
+
+        # Switching to a team the user does not belong to is rejected.
+        denied = client.post("/api/auth/switch-team", json={"teamId": "team:foreign"})
+        self.assertEqual((denied.status_code, denied.json()["code"]), (403, "no_team"))
+
+    def test_invites_list_revoke_and_reissue(self):
+        app, clients, _ = self.team()
+        owner = clients["owner"]
+        for role in ("lead", "member", "viewer"):
+            self.assertEqual(clients[role].get("/api/team/invites").status_code, 403)
+
+        made = owner.post("/api/team/invites", json={"role": "member", "email": "fresh@example.com"}).json()
+        self.assertIn("id", made)
+        self.assertEqual(made["status"], "active")
+
+        listed = owner.get("/api/team/invites")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        invites = listed.json()["invites"]
+        self.assertTrue(any(inv["id"] == made["id"] and inv["status"] == "active" for inv in invites))
+        self.assertNotIn("token", json.dumps(invites))
+        self.assertNotIn("token_hash", json.dumps(invites))
+
+        # Reissue revokes the old invite and issues a fresh working token.
+        reissued = owner.post(f"/api/team/invites/{made['id']}/reissue", json={})
+        self.assertEqual(reissued.status_code, 200, reissued.text)
+        reissued_body = reissued.json()
+        self.assertNotEqual(reissued_body["token"], made["token"])
+        self.assertEqual(reissued_body["email"], "fresh@example.com")
+        self.assertEqual(reissued_body["role"], "member")
+
+        old_accept = self.client(app).post(
+            f"/api/invites/{made['token']}/accept",
+            json={"email": "fresh@example.com", "password": PASSWORD, "name": "Фреш"},
+        )
+        self.assertEqual((old_accept.status_code, old_accept.json()["code"]), (410, "invite_revoked"))
+
+        # Revoke the reissued invite directly.
+        revoked = owner.delete(f"/api/team/invites/{reissued_body['id']}")
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        revoked_row = next(i for i in revoked.json()["invites"] if i["id"] == reissued_body["id"])
+        self.assertEqual(revoked_row["status"], "revoked")
+        self.assertEqual(
+            self.client(app).post(
+                f"/api/invites/{reissued_body['token']}/accept",
+                json={"email": "fresh@example.com", "password": PASSWORD, "name": "Фреш"},
+            ).status_code,
+            410,
+        )
+
+        # Used invite cannot be revoked or reissued.
+        used_inv = next(i for i in revoked.json()["invites"] if i["status"] == "used")
+        self.assertEqual(owner.delete(f"/api/team/invites/{used_inv['id']}").status_code, 409)
+        self.assertEqual(owner.post(f"/api/team/invites/{used_inv['id']}/reissue", json={}).status_code, 409)
+        self.assertEqual(owner.delete("/api/team/invites/missing").status_code, 404)
+
+    def test_profile_name_sync_team_rename_and_password_change(self):
+        app, clients, ids = self.team()
+        owner = clients["owner"]
+        member = clients["member"]
+        task = self.published_task(clients["lead"], assignee="Мария", request="sync-name")
+        self.assertEqual(task["assignee"], "Мария")
+
+        # Update member display name -> syncs to published tasks.
+        prof = member.patch("/api/auth/profile", json={"name": "Мария Иванова"})
+        self.assertEqual(prof.status_code, 200, prof.text)
+        self.assertEqual(prof.json()["user"]["name"], "Мария Иванова")
+        self.assertEqual(prof.json()["syncedTasks"], 1)
+        self.assertEqual(owner.get(f"/api/tasks/{task['id']}").json()["assignee"], "Мария Иванова")
+        self.assertEqual(member.get("/api/auth/me").json()["user"]["name"], "Мария Иванова")
+
+        # Rename team: owner-only.
+        for role in ("lead", "member", "viewer"):
+            self.assertEqual(clients[role].patch("/api/team", json={"name": "Хак"}).status_code, 403)
+        renamed = owner.patch("/api/team", json={"name": "Лес Плюс"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["team"]["name"], "Лес Плюс")
+        self.assertEqual(member.get("/api/auth/me").json()["team"]["name"], "Лес Плюс")
+
+        # Change password: wrong current password fails, weak new password fails, valid change revokes other sessions.
+        second_session = self.client(app).post(
+            "/api/auth/login", json={"email": "member@example.com", "password": PASSWORD}
+        ).json()["sessionToken"]
+        self.assertEqual(
+            member.post("/api/auth/password", json={"currentPassword": "wrong", "newPassword": "new strong pass"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            member.post("/api/auth/password", json={"currentPassword": PASSWORD, "newPassword": "short"}).status_code,
+            422,
+        )
+        changed = member.post(
+            "/api/auth/password",
+            json={"currentPassword": PASSWORD, "newPassword": "brand new strong password"},
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(
+            self.client(app).get("/api/auth/me", headers={"X-Replica-Session": second_session}).status_code,
+            401,
+        )
+        self.assertEqual(member.get("/api/auth/me").status_code, 200)
+        self.assertEqual(
+            self.client(app).post("/api/auth/login", json={"email": "member@example.com", "password": PASSWORD}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client(app).post(
+                "/api/auth/login",
+                json={"email": "member@example.com", "password": "brand new strong password"},
+            ).status_code,
+            200,
+        )
+
+    def test_owner_password_reset_link(self):
+        app, clients, ids = self.team()
+        owner = clients["owner"]
+        member = clients["member"]
+
+        for role in ("lead", "member", "viewer"):
+            self.assertEqual(
+                clients[role].post(f"/api/team/members/{ids['member']}/password-reset", json={}).status_code,
+                403,
+            )
+
+        # Promote lead to second owner; owner cannot reset another owner's password.
+        self.assertEqual(owner.patch(f"/api/team/members/{ids['lead']}", json={"role": "owner"}).status_code, 200)
+        self.assertEqual(
+            owner.post(f"/api/team/members/{ids['lead']}/password-reset", json={}).status_code,
+            403,
+        )
+
+        issued = owner.post(f"/api/team/members/{ids['member']}/password-reset", json={})
+        self.assertEqual(issued.status_code, 200, issued.text)
+        reset_data = issued.json()
+        token = reset_data["token"]
+        self.assertEqual(reset_data["resetUrl"], f"/reset-password/{token}")
+        self.assertNotIn(token, json.dumps(self.sql(app, "SELECT token_hash FROM password_resets")))
+
+        # Email mismatch and weak password are rejected.
+        wrong_email = self.client(app).post(
+            f"/api/auth/reset-password/{token}",
+            json={"email": "other@example.com", "password": "brand new strong password"},
+        )
+        self.assertEqual((wrong_email.status_code, wrong_email.json()["code"]), (403, "reset_email_mismatch"))
+        weak = self.client(app).post(
+            f"/api/auth/reset-password/{token}",
+            json={"email": "member@example.com", "password": "tiny"},
+        )
+        self.assertEqual(weak.status_code, 422)
+
+        # Valid reset revokes old sessions and logs in cleanly.
+        fresh = self.client(app)
+        done = fresh.post(
+            f"/api/auth/reset-password/{token}",
+            json={"email": "member@example.com", "password": "reset strong password"},
+        )
+        self.assertEqual(done.status_code, 200, done.text)
+        self.assertEqual(done.json()["user"]["id"], ids["member"])
+        self.assertEqual(member.get("/api/auth/me").status_code, 401)
+        self.assertEqual(fresh.get("/api/auth/me").status_code, 200)
+        # Single-use link rejects reuse.
+        reuse = self.client(app).post(
+            f"/api/auth/reset-password/{token}",
+            json={"email": "member@example.com", "password": "another strong password"},
+        )
+        self.assertEqual((reuse.status_code, reuse.json()["code"]), (409, "reset_used"))
+
+        # Expired link rejected with 410.
+        second = owner.post(f"/api/team/members/{ids['member']}/password-reset", json={}).json()
+        self.sql(app, "UPDATE password_resets SET expires_at=?", (time.time() - 1,))
+        expired = self.client(app).post(
+            f"/api/auth/reset-password/{second['token']}",
+            json={"email": "member@example.com", "password": "another strong password"},
+        )
+        self.assertEqual((expired.status_code, expired.json()["code"]), (410, "reset_expired"))
+
+    def test_member_open_task_counts_and_removal_reassignment(self):
+        app, clients, ids = self.team()
+        owner = clients["owner"]
+        lead = clients["lead"]
+        member = clients["member"]
+
+        open_task = self.published_task(lead, assignee="Мария", request="reassign-open")
+        done_task = self.published_task(lead, assignee="Мария", request="reassign-done")
+        # Mark done_task as accepted -> in_progress -> done so only open_task counts.
+        self.assertEqual(
+            member.post(
+                f"/api/tasks/{done_task['id']}",
+                json={"requestId": "d1", "expectedRevision": 1, "patch": {"assignmentState": "accepted"}},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            member.post(
+                f"/api/tasks/{done_task['id']}",
+                json={"requestId": "d2", "expectedRevision": 2, "patch": {"status": "in_progress"}},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            lead.post(
+                f"/api/tasks/{done_task['id']}",
+                json={"requestId": "d3", "expectedRevision": 3, "patch": {"status": "done"}},
+            ).status_code,
+            200,
+        )
+
+        members = owner.get("/api/team/members").json()["members"]
+        maria = next(m for m in members if m["id"] == ids["member"])
+        self.assertEqual(maria["openTaskCount"], 1)
+
+        # Invalid reassignment targets are rejected cleanly.
+        self.assertEqual(
+            owner.delete(f"/api/team/members/{ids['member']}?reassignToUserId={ids['member']}").status_code,
+            422,
+        )
+        self.assertEqual(
+            owner.delete(f"/api/team/members/{ids['member']}?reassignToUserId={ids['viewer']}").status_code,
+            422,
+        )
+        self.assertEqual(
+            owner.delete(f"/api/team/members/{ids['member']}?reassignToUserId=ghost").status_code,
+            404,
+        )
+
+        removed = owner.delete(f"/api/team/members/{ids['member']}?reassignToUserId={ids['lead']}")
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(removed.json()["reassignedTasks"], 1)
+
+        updated_open = owner.get(f"/api/tasks/{open_task['id']}").json()
+        self.assertEqual(updated_open["assigneeUserId"], ids["lead"])
+        self.assertEqual(updated_open["assignee"], "Лев")
+        self.assertEqual(updated_open["assignmentState"], "pending")
+        self.assertEqual(updated_open["revision"], 2)
+
+        untouched_done = owner.get(f"/api/tasks/{done_task['id']}").json()
+        self.assertEqual(untouched_done["assigneeUserId"], ids["member"])
+        self.assertEqual(untouched_done["status"], "done")
+
+    def test_legacy_invites_table_upgrades_idempotently(self):
+        app = self.make_app()
+        owner, _ = self.register(app)
+        made = owner.post("/api/team/invites", json={"role": "viewer"}).json()
+        # Simulate pre-upgrade invite rows that had NULL id before expand migration.
+        self.sql(app, "UPDATE invites SET id=NULL WHERE token_hash=?", (auth.digest(made["token"]),))
+        self.make_store()  # re-runs setup_schema idempotently
+        listed = owner.get("/api/team/invites").json()["invites"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], auth.digest(made["token"])[:16])
+        self.assertEqual(listed[0]["status"], "active")
+
 
 @unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")
 class PostgresAuthCase(AuthCase):

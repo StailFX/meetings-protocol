@@ -503,6 +503,93 @@ class Store:
             )
             return task
 
+    def open_task_counts(self, db, owner, members):
+        counts = {m["id"]: 0 for m in members}
+        if not members:
+            return counts
+        by_name = {}
+        for m in members:
+            key = person_key(m["name"])
+            if not key:
+                continue
+            by_name.setdefault(key, []).append(m["id"])
+        unique_by_name = {k: ids[0] for k, ids in by_name.items() if len(ids) == 1}
+        rows = self.execute(db, "SELECT data FROM tasks WHERE owner=?", (owner,)).fetchall()
+        for (raw,) in rows:
+            task = _normalize_task(json.loads(raw))
+            if task.get("status") == "done":
+                continue
+            assignee_uid = task.get("assigneeUserId")
+            if assignee_uid and assignee_uid in counts:
+                counts[assignee_uid] += 1
+            elif not assignee_uid:
+                matched = unique_by_name.get(person_key(task.get("assignee")))
+                if matched:
+                    counts[matched] += 1
+        return counts
+
+    def sync_user_name(self, db, user_id, new_name, team_ids):
+        synced_tasks = 0
+        for team_id in team_ids:
+            rows = self.execute(
+                db, "SELECT id, data FROM tasks WHERE owner=?", (team_id,)
+            ).fetchall()
+            for task_id, raw in rows:
+                task = json.loads(raw)
+                if task.get("assigneeUserId") == user_id and task.get("assignee") != new_name:
+                    task["assignee"] = new_name
+                    self.execute(
+                        db,
+                        "UPDATE tasks SET data=? WHERE owner=? AND id=?",
+                        (encode(task), team_id, task_id),
+                    )
+                    synced_tasks += 1
+            run_rows = self.execute(
+                db, "SELECT id, data FROM runs WHERE owner=?", (team_id,)
+            ).fetchall()
+            for run_id, raw in run_rows:
+                run = json.loads(raw)
+                changed = False
+                for action in run.get("actions", []):
+                    if action.get("assigneeUserId") == user_id and action.get("assignee") != new_name:
+                        action["assignee"] = new_name
+                        changed = True
+                if changed:
+                    self.execute(
+                        db,
+                        "UPDATE runs SET data=? WHERE owner=? AND id=?",
+                        (encode(run), team_id, run_id),
+                    )
+        return synced_tasks
+
+    def reassign_member_open_tasks(self, db, owner, from_user, to_user):
+        reassigned = 0
+        rows = self.execute(
+            db, "SELECT id, data FROM tasks WHERE owner=?", (owner,)
+        ).fetchall()
+        for task_id, raw in rows:
+            task = _normalize_task(json.loads(raw))
+            if task.get("status") == "done":
+                continue
+            assignee_uid = task.get("assigneeUserId")
+            belongs = (
+                assignee_uid == from_user["id"]
+                or (not assignee_uid and same_person(task.get("assignee"), from_user["name"]))
+            )
+            if not belongs:
+                continue
+            task["assigneeUserId"] = to_user["id"]
+            task["assignee"] = to_user["name"]
+            task["assignmentState"] = "pending"
+            task["revision"] += 1
+            self.execute(
+                db,
+                "UPDATE tasks SET data=? WHERE owner=? AND id=?",
+                (encode(task), owner, task_id),
+            )
+            reassigned += 1
+        return reassigned
+
     def update_question(self, owner, question_id, body):
         with self.transaction(owner) as db:
             operation = "question:" + question_id

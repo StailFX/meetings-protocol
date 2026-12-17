@@ -7,6 +7,7 @@ BEGIN;
 SET LOCAL statement_timeout = '5s';
 SET LOCAL lock_timeout = '5s';
 DROP TABLE IF EXISTS auth_sessions;
+DROP TABLE IF EXISTS password_resets;
 DROP TABLE IF EXISTS invites;
 DROP TABLE IF EXISTS memberships;
 DROP TABLE IF EXISTS login_failures;
