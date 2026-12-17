@@ -35,24 +35,28 @@ export type Action = Fields & {
   segmentId: string
   quote: string
   taskId: string | null
+  dismissed?: boolean
   origins?: Partial<Record<keyof Fields, 'source' | 'manual'>>
   clarificationHint?: string
   relatedTask?: RelatedTask
 }
+export type DecisionItem = { id?: string; text: string; segmentId: string }
+export type OpenQuestionItem = { id?: string; text: string; segmentId: string; status?: string; quote?: string }
 export type Run = {
   runId: string
   meetingId: string
   meetingTitle?: string
   sourceRevisionId: string
   revision: number
+  phase?: 'awaiting_clarification' | 'review' | 'published' | string
   participants: string[]
   meetingDate: string
   timeZone: string
   mode: 'live' | 'manual'
   actions: Action[]
   segments: { id: string; text: string }[]
-  decisions: { text: string; segmentId: string }[]
-  openQuestions: { text: string; segmentId: string }[]
+  decisions: DecisionItem[]
+  openQuestions: OpenQuestionItem[]
   agentMeta?: AgentMeta
 }
 
@@ -157,14 +161,27 @@ export async function ensureSession(force = false): Promise<string | null> {
   return task
 }
 
-export async function api<T>(path: string, body?: object, onUnauthorized?: () => void): Promise<T> {
+export async function api<T>(
+  path: string,
+  body?: object,
+  onUnauthorized?: () => void,
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+): Promise<T> {
   const baseUrl = resolveApiBaseUrl()
   if (!onUnauthorized) {
     if (path === '/session') return (await fetchSession(baseUrl, false)) as T
     if (sessionReadyForBase !== baseUrl && !readSessionToken()) await ensureSession()
   }
-  const http = client(baseUrl, onUnauthorized, !onUnauthorized && !body)
-  const value = body ? await http.post<T>(path, body) : await http.get<T>(path)
+  const effectiveMethod = method ?? (body ? 'POST' : 'GET')
+  const http = client(baseUrl, onUnauthorized, !onUnauthorized && effectiveMethod === 'GET')
+  const value =
+    effectiveMethod === 'PATCH'
+      ? await http.patch<T>(path, body)
+      : effectiveMethod === 'DELETE'
+        ? await http.delete<T>(path)
+        : effectiveMethod === 'POST'
+          ? await http.post<T>(path, body)
+          : await http.get<T>(path)
   if (value == null) throw new ApiError({ kind: 'bad_response' })
   return value
 }

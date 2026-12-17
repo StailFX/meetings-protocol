@@ -5,8 +5,11 @@ export type ProtocolMeetingItem = {
   runId: string
   title: string
   meetingDate: string
+  phase?: string
+  mode?: string
   publishedCount?: number
   actionCount?: number
+  questionCount?: number
 }
 
 export type ProtocolProvider = 'gigachat' | 'deterministic'

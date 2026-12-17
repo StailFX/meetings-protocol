@@ -1124,3 +1124,129 @@ test('a direct draft stays editable while the optional picker resolves', async (
   expect(document.activeElement).toBe(field)
   expect(field.value).toBe('Правки')
 })
+
+test('registryOnly embedded mode renders filterable protocol registry and navigates to /meetings', async () => {
+  const navigate = jest.fn()
+  const listMeetings = jest.fn().mockResolvedValue([
+    { id: 'm1', runId: 'r1', title: 'Планёрка по смете', meetingDate: '2026-12-11', phase: 'review', actionCount: 2, publishedCount: 1 },
+    { id: 'm2', runId: 'r2', title: 'Ретро спринта', meetingDate: '2026-12-10', phase: 'published', actionCount: 1, publishedCount: 1 },
+  ])
+  render(React.createElement(LiveProtocol, {
+    context: {
+      embedded: true,
+      registryOnly: true,
+      route: '/protocols',
+      auth: { role: 'owner' },
+      navigate,
+      services: { listMeetings },
+    },
+  }))
+  await screen.findByText('Планёрка по смете')
+  expect(screen.queryByLabelText('Расшифровка')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Опубликованы' }))
+  expect(screen.queryByText('Планёрка по смете')).toBeNull()
+  expect(screen.getByText('Ретро спринта')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: '+ Новая встреча' }))
+  expect(navigate).toHaveBeenCalledWith('/meetings')
+})
+
+test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-save on publish', async () => {
+  const navigate = jest.fn()
+  let current = {
+    ...base,
+    actions: [
+      { ...base.actions[0], assignee: 'Анна', dueDate: '2026-12-15' },
+      { ...base.actions[1], assignee: 'Олег', dueDate: '2026-12-16' },
+    ],
+    decisions: [{ id: 'd1', text: 'Фиксируем релиз', segmentId: 's1' }],
+    openQuestions: [{ id: 'q1', text: 'Кто ведёт демо?', segmentId: 's1' }],
+  }
+  const calls = []
+  fetch.mockImplementation(async (path, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase()
+    calls.push([method, path])
+    if (path === '/api/runs/run1' && method === 'GET') return response(current)
+    if (path === '/api/runs/run1/actions' && method === 'POST') {
+      const body = JSON.parse(opts.body)
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        actions: [...current.actions, { id: 'a3', title: body.title, assignee: body.assignee, dueDate: body.dueDate, segmentId: '', quote: '', taskId: null }],
+      }
+      return response(current)
+    }
+    if (path === '/api/runs/run1/actions/a2/dismiss' && method === 'POST') {
+      const body = JSON.parse(opts.body)
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        actions: current.actions.map(a => a.id === 'a2' ? { ...a, dismissed: body.dismissed || undefined } : a),
+      }
+      return response(current)
+    }
+    if (path === '/api/runs/run1/decisions/d1' && method === 'PATCH') {
+      const body = JSON.parse(opts.body)
+      current = { ...current, revision: current.revision + 1, decisions: [{ id: 'd1', text: body.text, segmentId: 's1' }] }
+      return response(current)
+    }
+    if (path.startsWith('/api/runs/run1/questions/q1') && method === 'DELETE') {
+      current = { ...current, revision: current.revision + 1, openQuestions: [] }
+      return response(current)
+    }
+    if (path === '/api/runs/run1/answer' && method === 'POST') {
+      const body = JSON.parse(opts.body)
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        actions: current.actions.map(a => a.id === body.actionId ? { ...a, title: body.title, assignee: body.assignee, dueDate: body.dueDate } : a),
+      }
+      return response(current)
+    }
+    if (path === '/api/runs/run1/publish' && method === 'POST') {
+      const body = JSON.parse(opts.body)
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        actions: current.actions.map(a => body.proposalIds.includes(a.id) ? { ...a, taskId: 'task-' + a.id } : a),
+      }
+      return response({ run: current, taskIds: body.proposalIds.map(id => 'task-' + id) })
+    }
+    throw Error(`${method} ${path}`)
+  })
+
+  render(React.createElement(LiveProtocol, {
+    context: { embedded: true, route: '/protocols/run1', auth: { role: 'owner' }, navigate },
+  }))
+  const cards = await screen.findAllByRole('article')
+  // Dismiss second action -> moves into Отклонённые предложения
+  fireEvent.click(within(cards[1]).getByRole('button', { name: 'Не поручение' }))
+  await screen.findByText('Предложение скрыто в «Отклонённые».')
+  expect(screen.getAllByRole('article').length).toBe(1)
+
+  // Add manual action
+  fireEvent.click(screen.getByRole('button', { name: '+ Добавить поручение' }))
+  fireEvent.change(screen.getByLabelText(/Формулировка поручения/), { target: { value: 'Согласовать договор' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Добавить' }))
+  await screen.findByText('Поручение добавлено в протокол.')
+  expect(screen.getAllByRole('article').length).toBe(2)
+
+  // Delete AI noise open question
+  const qSection = screen.getByRole('heading', { name: 'Открытые вопросы' }).closest('section')
+  fireEvent.click(within(qSection).getByRole('button', { name: 'Удалить' }))
+  await screen.findByText('Открытый вопрос удалён.')
+
+  // Seamless auto-save on publish: edit a1 without clicking Сохранить правки, check checkbox, click Опубликовать выбранные
+  const firstCard = screen.getAllByRole('article')[0]
+  fireEvent.change(within(firstCard).getByLabelText('Формулировка'), { target: { value: 'Отправить обновлённую смету' } })
+  const checkbox = within(firstCard).getByRole('checkbox', { name: 'Выбрать к публикации' })
+  expect(checkbox.getAttribute('aria-disabled')).toBeNull()
+  fireEvent.click(checkbox)
+  fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
+  await screen.findByText('Выбранные поручения опубликованы.')
+  expect(calls.some(([m, p]) => m === 'POST' && p === '/api/runs/run1/answer')).toBe(true)
+  expect(calls.some(([m, p]) => m === 'POST' && p === '/api/runs/run1/publish')).toBe(true)
+
+  // Direct link to published task
+  fireEvent.click(screen.getByRole('button', { name: 'Открыть на доске ↗' }))
+  expect(navigate).toHaveBeenCalledWith('/board/tasks/task-a1')
+})

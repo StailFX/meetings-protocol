@@ -1,11 +1,13 @@
 import {
   Button,
+  ButtonBase,
   Checkbox,
   Combobox,
   DatePicker,
   ConfirmDialog,
   Disclosure,
   ProgressBar,
+  SearchField,
   Select,
   TagInput,
   TextArea,
@@ -17,7 +19,7 @@ import {
 } from '@replica/ui'
 import { memo, useCallback, useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Provider, ReactReduxContext, useDispatch, useSelector } from 'react-redux'
-import { activeRunKey, api, ApiError, listTeamAccounts, type TeamAccount, protocolCommands, setApiBaseUrl } from './protocolApi'
+import { activeRunKey, api, ApiError, listTeamAccounts, type DecisionItem, type OpenQuestionItem, type TeamAccount, protocolCommands, setApiBaseUrl } from './protocolApi'
 import type { Action, Fields, Run, RunProgressEvent } from './protocolApi'
 import {
   apiModeToProvider,
@@ -47,13 +49,20 @@ import {
   AlertBanner,
   ClarificationHint,
   CountBadge,
+  DismissedRow,
+  DismissedSection,
+  FilterPills,
   FlagNoticeBanner,
   FormPanel,
+  HeroActions,
   HeroAgentMeta,
   HeroBanner,
   HeroBody,
   HeroMeta,
   HeroWave,
+  InlineFormActions,
+  InlineFormCard,
+  NoteActions,
   NoticeBanner,
   PanelCard,
   ProgressBox,
@@ -63,10 +72,15 @@ import {
   ProtocolSurface,
   PublishBar,
   QuoteBox,
+  RegistryCard,
+  RegistryList,
+  RegistrySection,
+  RegistryToolbar,
   RelatedTaskBanner,
   SectionHead,
   SidebarNoteCard,
   StartGrid,
+  StatusPill,
 } from './styled'
 
 export type { ProtocolMeetingItem }
@@ -83,6 +97,7 @@ export type ProtocolContext = {
   basePath?: string
   route?: string
   embedded?: boolean
+  registryOnly?: boolean
   apiBaseUrl?: string
   flags?: {
     auth?: boolean
@@ -127,6 +142,53 @@ function loadCachedZoneOptions(meetingDate: string): ComboboxOption[] {
 const initialDate = () => {
   const local = new Date()
   return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
+}
+
+function todayInZone(timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || 'Europe/Moscow',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date())
+    const year = parts.find((p) => p.type === 'year')?.value
+    const month = parts.find((p) => p.type === 'month')?.value
+    const day = parts.find((p) => p.type === 'day')?.value
+    if (year && month && day) return `${year}-${month}-${day}`
+  } catch {
+    // Fallback to local wall-clock calendar date
+  }
+  return initialDate()
+}
+
+function formatProtocolForClipboard(run: Run): string {
+  const lines: string[] = []
+  const title = run.meetingTitle || 'Протокол встречи'
+  lines.push(`${title} (${formatMeetingDate(run.meetingDate)})`)
+  const active = run.actions.filter((a) => !a.dismissed)
+  if (active.length) {
+    lines.push('', 'Поручения:')
+    for (const a of active) {
+      const meta = [a.assignee, a.dueDate ? `до ${formatMeetingDate(a.dueDate)}` : null].filter(Boolean).join(', ')
+      lines.push(`- ${a.title}${meta ? ` (${meta})` : ''}`)
+    }
+  }
+  if (run.decisions.length) {
+    lines.push('', 'Решения:')
+    for (const d of run.decisions) lines.push(`- ${d.text}`)
+  }
+  if (run.openQuestions.length) {
+    lines.push('', 'Открытые вопросы:')
+    for (const q of run.openQuestions) lines.push(`- ${q.text}`)
+  }
+  return lines.join('\n')
+}
+
+function newId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
 const russianDate = new Intl.DateTimeFormat('ru-RU', {
@@ -206,10 +268,11 @@ function routeRunId(route?: string) {
   }
 }
 
-function startParams(route?: string) {
+function startParams(route?: string, registryMode = false) {
   const url = new URL(window.location.href)
+  const explicit = routeRunId(route) || url.searchParams.get('runId')
   return {
-    runId: routeRunId(route) || url.searchParams.get('runId') || localStorage.getItem(activeRunKey),
+    runId: explicit || (registryMode ? null : localStorage.getItem(activeRunKey)),
     segmentId: url.searchParams.get('segmentId'),
   }
 }
@@ -357,12 +420,15 @@ const Row = memo(function Row({
   disabled,
   source,
   conflict,
+  today,
   change,
   save,
   select,
+  dismiss,
   navigate,
   meetingId,
   relatedTaskHref,
+  publishedTaskHref,
 }: {
   action: Action
   draft?: Partial<Fields>
@@ -372,18 +438,22 @@ const Row = memo(function Row({
   disabled: boolean
   source: boolean
   conflict: boolean
+  today: string
   change: (action: Action, field: keyof Fields, value: string | null) => void
   save: (action: Action) => void
   select: (id: string) => void
+  dismiss?: (action: Action) => void
   navigate?: ProtocolContext['navigate']
   meetingId: string
   relatedTaskHref?: string
+  publishedTaskHref?: string
 }) {
-  const openSource = navigate && (() => navigate(
+  const openSource = navigate && action.segmentId ? (() => navigate(
     `/sources/${encodeURIComponent(meetingId)}/segments/${encodeURIComponent(action.segmentId)}`,
-  ))
+  )) : undefined
   const related = action.relatedTask
   const openRelatedTask = navigate && related && (() => navigate(`/board/tasks/${encodeURIComponent(related.id)}`))
+  const openPublishedTask = navigate && action.taskId ? (() => navigate(`/board/tasks/${encodeURIComponent(action.taskId!)}`)) : undefined
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
   const matches = accounts?.filter(m => normalizeName(m.name) === normalizeName(fields.assignee))
@@ -486,6 +556,7 @@ const Row = memo(function Row({
           label="Срок"
           hint={origin('dueDate')}
           disabled={disabled || published}
+          today={today}
           value={fields.dueDate}
           onChange={(v) => change(action, 'dueDate', v)}
           clearable
@@ -507,35 +578,61 @@ const Row = memo(function Row({
           />
         ) : <p className="protocol-question protocol-title">Не удалось сопоставить исполнителя. Проверьте назначение на доске.</p>)}
       </fieldset>
-      <div data-segment={action.segmentId}>
-        <Disclosure variant="plain" summary="Исходная реплика" key={String(source)} defaultOpen={source}>
-          <QuoteBox className="protocol-quote-box">
-            <blockquote>{action.quote}</blockquote>
-            {openSource && (
-              <p className="protocol-source-jump">
-                <Button type="button" variant="ghost" onClick={openSource}>
-                  Открыть в транскрипте ↗
-                </Button>
-              </p>
-            )}
-          </QuoteBox>
-        </Disclosure>
-      </div>
+      {(action.quote || action.segmentId) && (
+        <div data-segment={action.segmentId || undefined}>
+          <Disclosure variant="plain" summary="Исходная реплика" key={String(source)} defaultOpen={source}>
+            <QuoteBox className="protocol-quote-box">
+              <blockquote>{action.quote}</blockquote>
+              {openSource && (
+                <p className="protocol-source-jump">
+                  <Button type="button" variant="ghost" onClick={openSource}>
+                    Открыть в транскрипте ↗
+                  </Button>
+                </p>
+              )}
+            </QuoteBox>
+          </Disclosure>
+        </div>
+      )}
       <footer>
-        <Button
-          type="button"
-          variant="secondary"
-          disabled={disabled || published || !dirty || !fields.title.trim()}
-          onClick={() => save(action)}
-        >
-          Сохранить правки
-        </Button>
-        <Checkbox
-          label="Выбрать к публикации"
-          checked={selected}
-          onChange={() => select(action.id)}
-          disabled={disabled || published || dirty || Boolean(missing)}
-        />
+        {published ? (
+          openPublishedTask ? (
+            <Button type="button" variant="secondary" size="sm" onClick={openPublishedTask}>
+              Открыть на доске ↗
+            </Button>
+          ) : publishedTaskHref ? (
+            <Button as="a" variant="secondary" size="sm" href={publishedTaskHref}>
+              Открыть на доске ↗
+            </Button>
+          ) : null
+        ) : (
+          <>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={disabled || !dirty || !fields.title.trim()}
+              onClick={() => save(action)}
+            >
+              Сохранить правки
+            </Button>
+            <Checkbox
+              label="Выбрать к публикации"
+              checked={selected}
+              onChange={() => select(action.id)}
+              disabled={disabled || Boolean(missing)}
+            />
+            {!disabled && dismiss && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => dismiss(action)}
+              >
+                Не поручение
+              </Button>
+            )}
+          </>
+        )}
       </footer>
     </ActionCard>
   )
@@ -565,10 +662,22 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const isAiParseEnabled = propAiParseEnabled ?? storeAiParseEnabled
   const effectiveMode: 'live' | 'manual' = isAiParseEnabled ? providerToApiMode(provider) : 'manual'
 
+  const registryMode = Boolean(context?.embedded && context?.registryOnly)
   const [waiting, setWaiting] = useState(false)
   const [liveProgress, setLiveProgress] = useState<{ event: RunProgressEvent; completed: number } | null>(null)
-  const [params] = useState(() => startParams(context?.route))
+  const [params] = useState(() => startParams(context?.route, registryMode))
   const [run, setRun] = useState<Run | null>(null)
+  const [registryQuery, setRegistryQuery] = useState('')
+  const [registryFilter, setRegistryFilter] = useState<'all' | 'review' | 'published'>('all')
+  const [addingAction, setAddingAction] = useState(false)
+  const [newActionTitle, setNewActionTitle] = useState('')
+  const [newActionAssignee, setNewActionAssignee] = useState('')
+  const [newActionDueDate, setNewActionDueDate] = useState<string | null>(null)
+  const [newActionSegmentId, setNewActionSegmentId] = useState('')
+  const [addingNote, setAddingNote] = useState<'decisions' | 'questions' | null>(null)
+  const [newNoteText, setNewNoteText] = useState('')
+  const [newNoteSegmentId, setNewNoteSegmentId] = useState('')
+  const [editingNote, setEditingNote] = useState<{ kind: 'decisions' | 'questions'; id: string; text: string; segmentId: string } | null>(null)
   const rosterKey = authenticated && canEdit && context?.auth?.user?.id && run?.actions.some(a => !a.taskId)
     ? JSON.stringify([context.apiBaseUrl, context.auth.team?.id, context.auth.user.id, run.runId]) : ''
   const [roster, setRoster] = useState<{ key: string; accounts: TeamAccount[] | null }>()
@@ -601,8 +710,9 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const [meetingTitle, setMeetingTitle] = useState('')
   const [text, setText] = useState('')
   const [participants, setParticipants] = useState<string[]>([])
-  const [meetingDate, setMeetingDate] = useState(initialDate)
   const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow')
+  const [dateTouched, setDateTouched] = useState(false)
+  const [meetingDate, setMeetingDate] = useState(() => todayInZone(Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Moscow'))
   const [zonesReadyDate, setZonesReadyDate] = useState<string | null>(() =>
     zoneOptionsCache.has(meetingDate) ? meetingDate : null,
   )
@@ -700,6 +810,12 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       setRestoring(true)
       setResumeId(requested)
       dispatch(setSelectedRunId(requested))
+    } else if (registryMode && !requested && context?.route?.split(/[?#]/, 1)[0]?.replace(/\/$/, '') === '/protocols' && (resumeId || run)) {
+      setResumeId(null)
+      setRun(null)
+      setDrafts({})
+      setChoices([])
+      dispatch(setSelectedRunId(null))
     }
   }, [context?.route])
 
@@ -720,11 +836,18 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       let target = resumeId
       const saved = pending?.path === '/runs' ? pending.body : canEdit && !target ? rejectedInput() : null
       if (saved) {
+        const hasTranscript = typeof saved.transcript === 'string' && saved.transcript.trim().length > 0
         if (typeof saved.transcript === 'string') setText(saved.transcript)
         if (typeof saved.meetingTitle === 'string') setMeetingTitle(saved.meetingTitle)
         if (Array.isArray(saved.participants)) setParticipants(saved.participants)
-        if (typeof saved.meetingDate === 'string') setMeetingDate(saved.meetingDate)
         if (typeof saved.timeZone === 'string') setZone(saved.timeZone)
+        if (hasTranscript && typeof saved.meetingDate === 'string') {
+          setMeetingDate(saved.meetingDate)
+          setDateTouched(true)
+        } else {
+          setMeetingDate(todayInZone(typeof saved.timeZone === 'string' ? saved.timeZone : zone))
+          setDateTouched(false)
+        }
         if (saved.mode === 'manual' || saved.mode === 'live') {
           dispatch(setProvider(isAiParseEnabled ? apiModeToProvider(saved.mode) : 'deterministic'))
         }
@@ -917,9 +1040,12 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       }
       if (Object.keys(edited).length) next[action.id] = edited
       else delete next[action.id]
+      const merged = { ...action, ...edited }
+      if (question(merged)) {
+        setChoices((ids) => (ids.includes(action.id) ? ids.filter((id) => id !== action.id) : ids))
+      }
       return next
     })
-    setChoices(ids => ids.includes(action.id) ? ids.filter(id => id !== action.id) : ids)
   }, [])
 
   const toggleRow = useCallback((id: string) => {
@@ -930,6 +1056,10 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const committedSave = useRef(save)
   useLayoutEffect(() => { committedSave.current = save })
   const saveRow = useCallback((action: Action) => committedSave.current(action), [])
+
+  const committedDismiss = useRef(dismissAction)
+  useLayoutEffect(() => { committedDismiss.current = dismissAction })
+  const dismissRow = useCallback((action: Action) => committedDismiss.current(action, true), [])
 
   function save(action: Action) {
     if (!run) return
@@ -952,20 +1082,203 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
       dispatch(setNotice('Правки сохранены.'))
     })
   }
+
+  function dismissAction(action: Action, dismissed: boolean) {
+    if (!run) return
+    void perform(async () => {
+      const saved = await api<Run>(
+        `${runPath}/actions/${encodeURIComponent(action.id)}/dismiss`,
+        { expectedRevision: run.revision, requestId: newId(), dismissed },
+        onUnauthorized,
+        'POST',
+      )
+      setRun(saved)
+      if (dismissed) {
+        setChoices((ids) => ids.filter((id) => id !== action.id))
+        setDrafts((current) => {
+          if (!current[action.id]) return current
+          const next = { ...current }
+          delete next[action.id]
+          return next
+        })
+      }
+      dispatch(setNotice(dismissed ? 'Предложение скрыто в «Отклонённые».' : 'Поручение возвращено в протокол.'))
+      refreshMeetings()
+    })
+  }
+
+  function createManualAction() {
+    if (!run) return
+    const title = newActionTitle.trim()
+    if (!title) {
+      dispatch(setError('Введите формулировку поручения.'))
+      return
+    }
+    void perform(async () => {
+      const saved = await api<Run>(
+        `${runPath}/actions`,
+        {
+          expectedRevision: run.revision,
+          requestId: newId(),
+          title,
+          assignee: newActionAssignee || null,
+          dueDate: newActionDueDate || null,
+          ...(newActionSegmentId ? { segmentId: newActionSegmentId } : {}),
+        },
+        onUnauthorized,
+        'POST',
+      )
+      setRun(saved)
+      setAddingAction(false)
+      setNewActionTitle('')
+      setNewActionAssignee('')
+      setNewActionDueDate(null)
+      setNewActionSegmentId('')
+      dispatch(setNotice('Поручение добавлено в протокол.'))
+      refreshMeetings()
+    })
+  }
+
+  function createNote(kind: 'decisions' | 'questions') {
+    if (!run) return
+    const value = newNoteText.trim()
+    if (!value) {
+      dispatch(setError(kind === 'decisions' ? 'Введите текст решения.' : 'Введите текст открытого вопроса.'))
+      return
+    }
+    void perform(async () => {
+      const saved = await api<Run>(
+        `${runPath}/${kind}`,
+        {
+          expectedRevision: run.revision,
+          requestId: newId(),
+          text: value,
+          ...(newNoteSegmentId ? { segmentId: newNoteSegmentId } : {}),
+        },
+        onUnauthorized,
+        'POST',
+      )
+      setRun(saved)
+      setAddingNote(null)
+      setNewNoteText('')
+      setNewNoteSegmentId('')
+      dispatch(setNotice(kind === 'decisions' ? 'Решение добавлено.' : 'Открытый вопрос добавлен.'))
+      if (kind === 'questions') context?.onChanged?.('question')
+    })
+  }
+
+  function saveEditedNote() {
+    if (!run || !editingNote) return
+    const value = editingNote.text.trim()
+    if (!value) {
+      dispatch(setError('Текст записи не может быть пустым.'))
+      return
+    }
+    const { kind, id, segmentId } = editingNote
+    void perform(async () => {
+      const saved = await api<Run>(
+        `${runPath}/${kind}/${encodeURIComponent(id)}`,
+        {
+          expectedRevision: run.revision,
+          requestId: newId(),
+          text: value,
+          segmentId,
+        },
+        onUnauthorized,
+        'PATCH',
+      )
+      setRun(saved)
+      setEditingNote(null)
+      dispatch(setNotice(kind === 'decisions' ? 'Решение обновлено.' : 'Открытый вопрос обновлён.'))
+      if (kind === 'questions') context?.onChanged?.('question')
+    })
+  }
+
+  function removeNote(kind: 'decisions' | 'questions', id: string) {
+    if (!run) return
+    void perform(async () => {
+      const query = new URLSearchParams({
+        expectedRevision: String(run.revision),
+        requestId: newId(),
+      }).toString()
+      const saved = await api<Run>(
+        `${runPath}/${kind}/${encodeURIComponent(id)}?${query}`,
+        undefined,
+        onUnauthorized,
+        'DELETE',
+      )
+      setRun(saved)
+      if (editingNote && editingNote.kind === kind && editingNote.id === id) setEditingNote(null)
+      dispatch(setNotice(kind === 'decisions' ? 'Решение удалено.' : 'Открытый вопрос удалён.'))
+      if (kind === 'questions') context?.onChanged?.('question')
+    })
+  }
+
+  async function copyProtocolSummary() {
+    if (!run) return
+    const summary = formatProtocolForClipboard(run)
+    try {
+      await navigator.clipboard.writeText(summary)
+      dispatch(setNotice('Протокол скопирован в буфер обмена.'))
+    } catch {
+      dispatch(setError('Не удалось скопировать протокол в буфер обмена.'))
+    }
+  }
+
   // Put the restored meeting in the picker immediately to reserve its final space.
   const pickerItems = run && context?.services?.listMeetings && !meetings.length
-    ? [{ runId: run.runId, title: run.meetingTitle || 'Встреча без названия', meetingDate: run.meetingDate }]
+    ? [{ id: run.meetingId, runId: run.runId, title: run.meetingTitle || 'Встреча без названия', meetingDate: run.meetingDate, phase: run.phase }]
     : meetings
-  const showBoard = context?.embedded && run?.actions.some(action => action.taskId)
-  const showPublish = !showBoard || (canEdit && run?.actions.some(action => !action.taskId))
-  const selected = choices.filter(
-    (id) => run?.actions.some((a) => a.id === id && !a.taskId && !question(a)) && !drafts[id],
+  const activeActions = useMemo(() => (run ? run.actions.filter((a) => !a.dismissed) : []), [run])
+  const dismissedActions = useMemo(() => (run ? run.actions.filter((a) => a.dismissed) : []), [run])
+  const readyActionIds = useMemo(
+    () =>
+      activeActions
+        .filter((a) => !a.taskId && !question({ ...a, ...drafts[a.id] }))
+        .map((a) => a.id),
+    [activeActions, drafts],
   )
+  const showBoard = context?.embedded && activeActions.some((action) => action.taskId)
+  const showPublish = !showBoard || (canEdit && activeActions.some((action) => !action.taskId))
+  const selected = choices.filter((id) => readyActionIds.includes(id))
+  const allReadySelected = readyActionIds.length > 0 && readyActionIds.every((id) => selected.includes(id))
+
+  function toggleSelectAllReady() {
+    if (allReadySelected) {
+      setChoices((ids) => ids.filter((id) => !readyActionIds.includes(id)))
+    } else {
+      setChoices(readyActionIds)
+    }
+  }
+
   function publish() {
     if (!run || !selected.length) return
     void perform(async () => {
+      let currentRun = run
+      // Seamlessly persist any unsaved edits on selected items before publishing.
+      for (const id of selected) {
+        const dirtyDraft = drafts[id]
+        if (!dirtyDraft || !Object.keys(dirtyDraft).length) continue
+        const action = currentRun.actions.find((a) => a.id === id)
+        if (!action || action.taskId || action.dismissed) continue
+        const { title, assignee, assigneeUserId, dueDate } = { ...action, ...dirtyDraft }
+        currentRun = await mutate<Run>(runPath + '/answer', {
+          expectedRevision: currentRun.revision,
+          actionId: action.id,
+          title,
+          assignee,
+          ...(assigneeUserId ? { assigneeUserId } : {}),
+          dueDate,
+        })
+        setRun(currentRun)
+        setDrafts((current) => {
+          const next = { ...current }
+          delete next[id]
+          return next
+        })
+      }
       const result = await mutate<{ run: Run; taskIds: string[] }>(runPath + '/publish', {
-        expectedRevision: run.revision,
+        expectedRevision: currentRun.revision,
         proposalIds: selected,
       })
       setRun(result.run)
@@ -983,6 +1296,19 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
     context.navigate('/board')
   }
 
+  const filteredRegistry = useMemo(() => {
+    const q = registryQuery.trim().toLocaleLowerCase('ru')
+    return meetings.filter((m) => {
+      const isPublished =
+        m.phase === 'published' ||
+        (typeof m.actionCount === 'number' && m.actionCount > 0 && (m.publishedCount ?? 0) >= m.actionCount)
+      if (registryFilter === 'published' && !isPublished) return false
+      if (registryFilter === 'review' && isPublished) return false
+      if (!q) return true
+      return (m.title || '').toLocaleLowerCase('ru').includes(q)
+    })
+  }, [meetings, registryQuery, registryFilter])
+
   const heroSubtitleParts = run
     ? [
         formatMeetingDate(run.meetingDate),
@@ -992,6 +1318,17 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
     : []
   const agentSummary = run?.mode === 'live' ? formatAgentMeta(run.agentMeta) : null
   const progressDisplay = describeRunProgress(liveProgress)
+  const activeRunToday = run ? todayInZone(run.timeZone) : todayInZone(zone)
+  const segmentOptions = useMemo(
+    () => [
+      { value: '', label: 'Без привязки к реплике' },
+      ...(run?.segments ?? []).map((s, idx) => ({
+        value: s.id,
+        label: `№${idx + 1}: ${s.text.length > 72 ? s.text.slice(0, 72) + '…' : s.text}`,
+      })),
+    ],
+    [run?.segments],
+  )
 
   return (
     <ProtocolSurface
@@ -1013,8 +1350,12 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
         <header className="protocol-intro protocol-page-head">
           <div className="protocol-heading">
             <p className="protocol-eyebrow">Реплика / Разбор встречи</p>
-            <h1>Протокол встречи</h1>
-            <p className="protocol-lead">Проверьте поручения, решения и открытые вопросы по словам участников.</p>
+            <h1>{registryMode && !run ? 'Протоколы' : 'Протокол встречи'}</h1>
+            <p className="protocol-lead">
+              {registryMode && !run
+                ? 'Реестр разборов встреч: проверяйте поручения, решения и вопросы перед публикацией на доску.'
+                : 'Проверьте поручения, решения и открытые вопросы по словам участников.'}
+            </p>
           </div>
           <ActionBar className="protocol-nav" aria-label="Разделы">
             {!context?.embedded && (
@@ -1022,12 +1363,27 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                 Открыть доску
               </Button>
             )}
-            {canEdit && (run || (restoreError && resumeId)) && (
+            {registryMode && canEdit && (
+              <Button
+                type="button"
+                variant={run ? 'secondary' : 'primary'}
+                disabled={busy}
+                onClick={() => context?.navigate?.('/meetings')}
+              >
+                + Новая встреча
+              </Button>
+            )}
+            {registryMode && (run || (restoreError && resumeId)) && (
+              <Button type="button" variant="secondary" disabled={busy} onClick={newMeeting}>
+                Все протоколы
+              </Button>
+            )}
+            {!registryMode && canEdit && (run || (restoreError && resumeId)) && (
               <Button type="button" variant="secondary" disabled={busy} onClick={newMeeting}>
                 Новая встреча
               </Button>
             )}
-            {!restoring && pickerItems.length > 0 && (
+            {!restoring && pickerItems.length > 0 && !(registryMode && !run) && (
               <Select
                 className="protocol-picker"
                 label="Сохранённые встречи"
@@ -1035,7 +1391,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                 value={run?.runId ?? selectedRunId ?? ''}
                 onChange={openMeeting}
                 options={[
-                  { value: '', label: 'Новая расшифровка…' },
+                  { value: '', label: registryMode ? 'Все протоколы…' : 'Новая расшифровка…' },
                   ...pickerItems.map((m) => ({
                     value: m.runId,
                     label: m.title + ' (' + formatMeetingDate(m.meetingDate) + ')',
@@ -1053,6 +1409,11 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
               {agentSummary && (
                 <HeroAgentMeta className="protocol-agent-meta">{agentSummary}</HeroAgentMeta>
               )}
+              <HeroActions>
+                <Button type="button" variant="secondary" size="sm" onClick={() => void copyProtocolSummary()}>
+                  Скопировать протокол
+                </Button>
+              </HeroActions>
             </HeroBody>
             <HeroWave />
           </HeroBanner>
@@ -1081,6 +1442,80 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
               Повторить загрузку
             </Button>
           </div>
+        ) : !run && registryMode ? (
+          <RegistrySection aria-label="Реестр протоколов">
+            <RegistryToolbar>
+              <FilterPills role="group" aria-label="Фильтр протоколов по статусу">
+                {([
+                  ['all', 'Все'],
+                  ['review', 'Требуют проверки'],
+                  ['published', 'Опубликованы'],
+                ] as const).map(([key, label]) => (
+                  <ButtonBase
+                    key={key}
+                    type="button"
+                    aria-pressed={registryFilter === key}
+                    onClick={() => setRegistryFilter(key)}
+                  >
+                    {label}
+                  </ButtonBase>
+                ))}
+              </FilterPills>
+              <SearchField
+                label="Поиск протоколов"
+                hideLabel
+                placeholder="Поиск по названию встречи…"
+                value={registryQuery}
+                onValueChange={setRegistryQuery}
+              />
+            </RegistryToolbar>
+            {!meetings.length ? (
+              <PanelCard>
+                <h2>Пока нет готовых протоколов</h2>
+                <p className="protocol-lead">
+                  Загрузите расшифровку или запись в разделе «Встречи» — после разбора протокол появится здесь.
+                </p>
+                {canEdit && (
+                  <InlineFormActions>
+                    <Button type="button" variant="primary" onClick={() => context?.navigate?.('/meetings')}>
+                      Перейти во «Встречи»
+                    </Button>
+                  </InlineFormActions>
+                )}
+              </PanelCard>
+            ) : !filteredRegistry.length ? (
+              <PanelCard>
+                <p className="protocol-empty">По выбранному фильтру протоколов не найдено.</p>
+              </PanelCard>
+            ) : (
+              <RegistryList>
+                {filteredRegistry.map((m) => {
+                  const total = m.actionCount ?? 0
+                  const published = m.publishedCount ?? 0
+                  const isPublished = m.phase === 'published' || (total > 0 && published >= total)
+                  return (
+                    <RegistryCard key={m.runId}>
+                      <div>
+                        <StatusPill $tone={isPublished ? 'published' : 'review'}>
+                          {isPublished ? 'Опубликовано' : 'Требует проверки'}
+                        </StatusPill>
+                        <h3 style={{ marginTop: 8 }}>{m.title}</h3>
+                        <p className="protocol-lead" style={{ margin: '4px 0 0', fontSize: 13.5 }}>
+                          {formatMeetingDate(m.meetingDate)}
+                          {total > 0 ? ` · ${published} из ${total} на доске` : ' · без поручений'}
+                        </p>
+                      </div>
+                      <InlineFormActions>
+                        <Button type="button" variant="secondary" size="sm" onClick={() => openMeeting(m.runId)}>
+                          Открыть протокол
+                        </Button>
+                      </InlineFormActions>
+                    </RegistryCard>
+                  )
+                })}
+              </RegistryList>
+            )}
+          </RegistrySection>
         ) : !run ? (
           <StartGrid className="protocol-start-grid">
             {canEdit && (
@@ -1142,10 +1577,14 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                     label="Дата встречи"
                     error={fieldErrors.meetingDate}
                     disabled={busy}
+                    today={todayInZone(zone)}
                     value={meetingDate}
                     clearable={false}
                     onChange={(v) => {
-                      if (v) setMeetingDate(v)
+                      if (v) {
+                        setMeetingDate(v)
+                        setDateTouched(true)
+                      }
                       clearFieldErrors()
                     }}
                   />
@@ -1157,6 +1596,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                     value={zone}
                     onChange={(value) => {
                       setZone(value)
+                      if (!dateTouched) setMeetingDate(todayInZone(value))
                       clearFieldErrors()
                     }}
                   />
@@ -1290,11 +1730,79 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
           <ProtocolLayout className="protocol-layout">
             <section className="protocol-actions-col">
               <SectionHead className="protocol-section-head">
-                <h2>Поручения</h2>
-                <CountBadge className="protocol-count">{run.actions.length}</CountBadge>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <h2>Поручения</h2>
+                  <CountBadge className="protocol-count">{activeActions.length}</CountBadge>
+                </div>
+                {canEdit && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => setAddingAction((v) => !v)}
+                  >
+                    {addingAction ? 'Скрыть форму' : '+ Добавить поручение'}
+                  </Button>
+                )}
               </SectionHead>
-              {!run.actions.length && <p className="protocol-empty">Поручений не найдено.</p>}
-              {run.actions.map((action) => (
+              {addingAction && canEdit && (
+                <InlineFormCard
+                  aria-label="Новое поручение"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    createManualAction()
+                  }}
+                >
+                  <TextField
+                    label="Формулировка поручения"
+                    required
+                    disabled={busy}
+                    value={newActionTitle}
+                    placeholder="Например, согласовать смету с клиентом"
+                    onValueChange={setNewActionTitle}
+                  />
+                  <div className="protocol-fields">
+                    <Select
+                      label="Исполнитель"
+                      disabled={busy}
+                      value={newActionAssignee}
+                      onChange={setNewActionAssignee}
+                      options={[
+                        { value: '', label: 'Выбрать участника' },
+                        ...run.participants.map((p) => ({ value: p, label: p })),
+                      ]}
+                    />
+                    <DatePicker
+                      label="Срок"
+                      disabled={busy}
+                      today={activeRunToday}
+                      value={newActionDueDate}
+                      onChange={setNewActionDueDate}
+                      clearable
+                    />
+                  </div>
+                  {run.segments.length > 0 && (
+                    <Select
+                      label="Привязка к реплике (необязательно)"
+                      disabled={busy}
+                      value={newActionSegmentId}
+                      onChange={setNewActionSegmentId}
+                      options={segmentOptions}
+                    />
+                  )}
+                  <InlineFormActions>
+                    <Button type="submit" variant="primary" size="sm" loading={busy} disabled={!newActionTitle.trim()}>
+                      Добавить
+                    </Button>
+                    <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => setAddingAction(false)}>
+                      Отмена
+                    </Button>
+                  </InlineFormActions>
+                </InlineFormCard>
+              )}
+              {!activeActions.length && <p className="protocol-empty">Поручений не найдено.</p>}
+              {activeActions.map((action) => (
                 <Row
                   key={action.id}
                   action={action}
@@ -1302,12 +1810,14 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   accounts={roster?.key === rosterKey ? roster.accounts : undefined}
                   draft={drafts[action.id]}
                   disabled={busy || !canEdit}
-                  source={sourceId === action.segmentId}
+                  source={Boolean(action.segmentId && sourceId === action.segmentId)}
                   conflict={conflict}
+                  today={activeRunToday}
                   selected={selected.includes(action.id)}
                   change={change}
                   save={saveRow}
                   select={toggleRow}
+                  dismiss={canEdit ? dismissRow : undefined}
                   navigate={context?.navigate}
                   meetingId={run.meetingId}
                   relatedTaskHref={
@@ -1315,9 +1825,24 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                       ? `${board.replace(/\/$/, '')}/tasks/${encodeURIComponent(action.relatedTask.id)}`
                       : undefined
                   }
+                  publishedTaskHref={
+                    action.taskId
+                      ? `${board.replace(/\/$/, '')}/tasks/${encodeURIComponent(action.taskId)}`
+                      : undefined
+                  }
                 />
               ))}
               <PublishBar className="protocol-publish-bar">
+                {showPublish && canEdit && readyActionIds.length > 1 && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={toggleSelectAllReady}
+                  >
+                    {allReadySelected ? 'Снять выбор' : `Выбрать все готовые (${readyActionIds.length})`}
+                  </Button>
+                )}
                 {showPublish && (
                   <Button
                     variant="primary"
@@ -1337,35 +1862,201 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
                   </Button>
                 )}
               </PublishBar>
+              {dismissedActions.length > 0 && (
+                <DismissedSection aria-label="Отклонённые предложения">
+                  <Disclosure
+                    variant="plain"
+                    summary={`Отклонённые предложения (${dismissedActions.length})`}
+                  >
+                    {dismissedActions.map((item) => (
+                      <DismissedRow key={item.id}>
+                        <div>
+                          <strong>{item.title}</strong>
+                          {item.quote && <p>{item.quote}</p>}
+                        </div>
+                        {canEdit && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => dismissAction(item, false)}
+                          >
+                            Вернуть
+                          </Button>
+                        )}
+                      </DismissedRow>
+                    ))}
+                  </Disclosure>
+                </DismissedSection>
+              )}
             </section>
             <aside className="protocol-sidebar">
-              {[
-                { heading: 'Решения', rows: run.decisions },
-                { heading: 'Открытые вопросы', rows: run.openQuestions },
-              ].map((group) => (
+              {(
+                [
+                  { kind: 'decisions' as const, heading: 'Решения', rows: run.decisions as Array<DecisionItem | OpenQuestionItem> },
+                  { kind: 'questions' as const, heading: 'Открытые вопросы', rows: run.openQuestions as Array<DecisionItem | OpenQuestionItem> },
+                ]
+              ).map((group) => (
                 <section key={group.heading} className="protocol-side-group">
                   <SectionHead className="protocol-section-head">
-                    <h2>{group.heading}</h2>
-                    <CountBadge className="protocol-count">{group.rows.length}</CountBadge>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <h2>{group.heading}</h2>
+                      <CountBadge className="protocol-count">{group.rows.length}</CountBadge>
+                    </div>
+                    {canEdit && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          setAddingNote((prev) => (prev === group.kind ? null : group.kind))
+                          setNewNoteText('')
+                          setNewNoteSegmentId('')
+                        }}
+                      >
+                        + Добавить
+                      </Button>
+                    )}
                   </SectionHead>
+                  {addingNote === group.kind && canEdit && (
+                    <InlineFormCard
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        createNote(group.kind)
+                      }}
+                    >
+                      <TextArea
+                        label={group.kind === 'decisions' ? 'Текст решения' : 'Текст вопроса'}
+                        required
+                        disabled={busy}
+                        minRows={2}
+                        maxRows={6}
+                        autosize
+                        value={newNoteText}
+                        onValueChange={setNewNoteText}
+                      />
+                      {run.segments.length > 0 && (
+                        <Select
+                          label="Реплика (необязательно)"
+                          disabled={busy}
+                          value={newNoteSegmentId}
+                          onChange={setNewNoteSegmentId}
+                          options={segmentOptions}
+                        />
+                      )}
+                      <InlineFormActions>
+                        <Button type="submit" variant="primary" size="sm" loading={busy} disabled={!newNoteText.trim()}>
+                          Сохранить
+                        </Button>
+                        <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => setAddingNote(null)}>
+                          Отмена
+                        </Button>
+                      </InlineFormActions>
+                    </InlineFormCard>
+                  )}
                   {!group.rows.length && <p className="protocol-empty">Нет записей.</p>}
-                  {group.rows.map((item, i) => (
-                    <SidebarNoteCard className="protocol-note" key={i}>
-                      <p>{item.text}</p>
-                      <div data-segment={item.segmentId}>
-                        <Disclosure
-                          variant="plain"
-                          summary="Исходная реплика"
-                          key={String(sourceId === item.segmentId)}
-                          defaultOpen={sourceId === item.segmentId}
-                        >
-                          <QuoteBox className="protocol-quote-box">
-                            <blockquote>{run.segments.find((s) => s.id === item.segmentId)?.text}</blockquote>
-                          </QuoteBox>
-                        </Disclosure>
-                      </div>
-                    </SidebarNoteCard>
-                  ))}
+                  {group.rows.map((item, i) => {
+                    const itemId = item.id || `d-${i}`
+                    const isEditing = editingNote?.kind === group.kind && editingNote.id === itemId
+                    const segText = item.segmentId
+                      ? run.segments.find((s) => s.id === item.segmentId)?.text
+                      : undefined
+                    return (
+                      <SidebarNoteCard className="protocol-note" key={itemId}>
+                        {isEditing ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              saveEditedNote()
+                            }}
+                          >
+                            <TextArea
+                              label="Текст записи"
+                              required
+                              disabled={busy}
+                              minRows={2}
+                              maxRows={6}
+                              autosize
+                              value={editingNote.text}
+                              onValueChange={(value) => setEditingNote((cur) => (cur ? { ...cur, text: value } : cur))}
+                            />
+                            <InlineFormActions style={{ marginTop: 8 }}>
+                              <Button type="submit" variant="primary" size="sm" loading={busy}>
+                                Сохранить
+                              </Button>
+                              <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => setEditingNote(null)}>
+                                Отмена
+                              </Button>
+                            </InlineFormActions>
+                          </form>
+                        ) : (
+                          <>
+                            <p>{item.text}</p>
+                            {item.segmentId && segText && (
+                              <div data-segment={item.segmentId}>
+                                <Disclosure
+                                  variant="plain"
+                                  summary="Исходная реплика"
+                                  key={String(sourceId === item.segmentId)}
+                                  defaultOpen={sourceId === item.segmentId}
+                                >
+                                  <QuoteBox className="protocol-quote-box">
+                                    <blockquote>{segText}</blockquote>
+                                    {context?.navigate && (
+                                      <p className="protocol-source-jump">
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          onClick={() =>
+                                            context.navigate?.(
+                                              `/sources/${encodeURIComponent(run.meetingId)}/segments/${encodeURIComponent(item.segmentId)}`,
+                                            )
+                                          }
+                                        >
+                                          К цитате ↗
+                                        </Button>
+                                      </p>
+                                    )}
+                                  </QuoteBox>
+                                </Disclosure>
+                              </div>
+                            )}
+                            {canEdit && (
+                              <NoteActions>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    setEditingNote({
+                                      kind: group.kind,
+                                      id: itemId,
+                                      text: item.text,
+                                      segmentId: item.segmentId || '',
+                                    })
+                                  }
+                                >
+                                  Изменить
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => removeNote(group.kind, itemId)}
+                                >
+                                  Удалить
+                                </Button>
+                              </NoteActions>
+                            )}
+                          </>
+                        )}
+                      </SidebarNoteCard>
+                    )
+                  })}
                 </section>
               ))}
             </aside>
