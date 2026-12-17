@@ -571,3 +571,193 @@ class FlowTest(unittest.TestCase):
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
         self.assertEqual(accepted.json()["assignmentState"], "accepted")
+
+    def test_manual_action_dismiss_restore_and_reopen_after_publish(self):
+        # Dismiss second AI proposal so only first remains active
+        second_id = self.run["actions"][1]["id"]
+        dismissed = self.client.post(
+            f"{self.url}/actions/{second_id}/dismiss",
+            json={"requestId": "dismiss-2", "expectedRevision": 1, "dismissed": True},
+        )
+        self.assertEqual(dismissed.status_code, 200, dismissed.text)
+        self.assertTrue(dismissed.json()["actions"][1]["dismissed"])
+        self.assertEqual(dismissed.json()["revision"], 2)
+
+        # Idempotent replay returns exact same state
+        self.assertEqual(
+            self.client.post(
+                f"{self.url}/actions/{second_id}/dismiss",
+                json={"requestId": "dismiss-2", "expectedRevision": 1, "dismissed": True},
+            ).json(),
+            dismissed.json(),
+        )
+
+        # Dismissed action cannot be edited or published
+        self.assertEqual(
+            self.client.post(
+                self.url + "/answer",
+                json=dict(self.answer, actionId=second_id, requestId="edit-dismissed", expectedRevision=2),
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post(
+                self.url + "/publish",
+                json={"requestId": "pub-dismissed", "expectedRevision": 2, "proposalIds": [second_id]},
+            ).status_code,
+            422,
+        )
+
+        # Add manual action without transcript segment
+        added = self.client.post(
+            f"{self.url}/actions",
+            json={
+                "requestId": "add-manual",
+                "expectedRevision": 2,
+                "title": "Проверить договор с юристами",
+                "assignee": "Кира",
+                "dueDate": "2026-12-20",
+            },
+        )
+        self.assertEqual(added.status_code, 200, added.text)
+        manual_action = added.json()["actions"][-1]
+        self.assertEqual(manual_action["segmentId"], "")
+        self.assertEqual(manual_action["quote"], "")
+        self.assertEqual(manual_action["origins"]["title"], "manual")
+
+        # Save first action & publish both active actions -> phase becomes published
+        rev = added.json()["revision"]
+        saved = self.client.post(
+            self.url + "/answer",
+            json=dict(self.answer, requestId="save-1", expectedRevision=rev),
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        pub = self.client.post(
+            self.url + "/publish",
+            json={
+                "requestId": "pub-both",
+                "expectedRevision": saved.json()["revision"],
+                "proposalIds": [self.run["actions"][0]["id"], manual_action["id"]],
+            },
+        )
+        self.assertEqual(pub.status_code, 200, pub.text)
+        self.assertEqual(pub.json()["run"]["phase"], "published")
+
+        # GET /api/runs excludes dismissed action from actionCount
+        listed = [m for m in self.client.get("/api/runs").json()["meetings"] if m["runId"] == self.run["runId"]][0]
+        self.assertEqual(listed["actionCount"], 2)
+        self.assertEqual(listed["publishedCount"], 2)
+
+        # Restore dismissed action EVEN AFTER published -> reopens checkpoint cleanly so it can be edited & published!
+        restored = self.client.post(
+            f"{self.url}/actions/{second_id}/dismiss",
+            json={
+                "requestId": "restore-2",
+                "expectedRevision": pub.json()["run"]["revision"],
+                "dismissed": False,
+            },
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertNotIn("dismissed", restored.json()["actions"][1])
+        self.assertEqual(restored.json()["phase"], "awaiting_clarification")
+
+        edited2 = self.client.post(
+            self.url + "/answer",
+            json={
+                "requestId": "edit-restored",
+                "expectedRevision": restored.json()["revision"],
+                "actionId": second_id,
+                "title": "Обновить макет баннера",
+                "assignee": "Кира",
+                "dueDate": "2026-12-22",
+            },
+        )
+        self.assertEqual(edited2.status_code, 200, edited2.text)
+        pub2 = self.client.post(
+            self.url + "/publish",
+            json={
+                "requestId": "pub-restored",
+                "expectedRevision": edited2.json()["revision"],
+                "proposalIds": [second_id],
+            },
+        )
+        self.assertEqual(pub2.status_code, 200, pub2.text)
+        self.assertEqual(pub2.json()["run"]["phase"], "published")
+        self.assertEqual(len(self.client.get("/api/tasks").json()["tasks"]), 3)
+
+    def test_decisions_and_questions_crud_sync_with_followup(self):
+        # Add, edit, delete decision
+        d_add = self.client.post(
+            f"{self.url}/decisions",
+            json={"requestId": "d1", "expectedRevision": 1, "text": "Запускаем в пятницу", "segmentId": "s1"},
+        )
+        self.assertEqual(d_add.status_code, 200, d_add.text)
+        dec_id = d_add.json()["decisions"][0]["id"]
+        d_edit = self.client.patch(
+            f"{self.url}/decisions/{dec_id}",
+            json={"requestId": "d2", "expectedRevision": d_add.json()["revision"], "text": "Запускаем в понедельник"},
+        )
+        self.assertEqual(d_edit.status_code, 200, d_edit.text)
+        self.assertEqual(d_edit.json()["decisions"][0]["text"], "Запускаем в понедельник")
+        d_del = self.client.delete(
+            f"{self.url}/decisions/{dec_id}",
+            params={"expectedRevision": d_edit.json()["revision"], "requestId": "d3"},
+        )
+        self.assertEqual(d_del.status_code, 200, d_del.text)
+        self.assertEqual(d_del.json()["decisions"], [])
+
+        # Add two questions, delete noise before publish, edit remaining
+        q1_res = self.client.post(
+            f"{self.url}/questions",
+            json={"requestId": "q1", "expectedRevision": d_del.json()["revision"], "text": "Какой бюджет?", "segmentId": "s1"},
+        )
+        self.assertEqual(q1_res.status_code, 200, q1_res.text)
+        q1_id = q1_res.json()["openQuestions"][0]["id"]
+        q2_res = self.client.post(
+            f"{self.url}/questions",
+            json={"requestId": "q2", "expectedRevision": q1_res.json()["revision"], "text": "Шум от AI"},
+        )
+        q2_id = q2_res.json()["openQuestions"][1]["id"]
+        q2_del = self.client.delete(
+            f"{self.url}/questions/{q2_id}",
+            params={"expectedRevision": q2_res.json()["revision"], "requestId": "q3"},
+        )
+        self.assertEqual(q2_del.status_code, 200, q2_del.text)
+        self.assertEqual(len(q2_del.json()["openQuestions"]), 1)
+
+        # Publish one action -> only q1 enters /api/questions
+        saved = self.client.post(
+            self.url + "/answer",
+            json=dict(self.answer, requestId="a-q", expectedRevision=q2_del.json()["revision"]),
+        )
+        pub = self.client.post(
+            self.url + "/publish",
+            json={"requestId": "p-q", "expectedRevision": saved.json()["revision"], "proposalIds": [self.answer["actionId"]]},
+        )
+        self.assertEqual(pub.status_code, 200, pub.text)
+        questions = self.client.get("/api/questions").json()["questions"]
+        self.assertEqual([q["id"] for q in questions], [q1_id])
+        self.assertEqual(questions[0]["text"], "Какой бюджет?")
+
+        # Post-publish edit and delete sync with /api/questions
+        q1_upd = self.client.patch(
+            f"{self.url}/questions/{q1_id}",
+            json={"requestId": "q4", "expectedRevision": pub.json()["run"]["revision"], "text": "Уточнить финальный бюджет"},
+        )
+        self.assertEqual(q1_upd.status_code, 200, q1_upd.text)
+        self.assertEqual(
+            self.client.get("/api/questions").json()["questions"][0]["text"],
+            "Уточнить финальный бюджет",
+        )
+        q3_add = self.client.post(
+            f"{self.url}/questions",
+            json={"requestId": "q5", "expectedRevision": q1_upd.json()["revision"], "text": "Новый вопрос после публикации"},
+        )
+        self.assertEqual(q3_add.status_code, 200, q3_add.text)
+        self.assertEqual(len(self.client.get("/api/questions").json()["questions"]), 2)
+        q1_rm = self.client.delete(
+            f"{self.url}/questions/{q1_id}",
+            params={"expectedRevision": q3_add.json()["revision"], "requestId": "q6"},
+        )
+        self.assertEqual(q1_rm.status_code, 200, q1_rm.text)
+        self.assertEqual(len(self.client.get("/api/questions").json()["questions"]), 1)

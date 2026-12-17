@@ -101,6 +101,34 @@ class Publish(Revision):
         return values
 
 
+class RunActionCreate(Revision):
+    title: Text
+    assignee: Name | None = None
+    assigneeUserId: Name | None = None
+    dueDate: str | None = None
+    segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
+    quote: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] | None = None
+
+    @field_validator("dueDate")
+    @classmethod
+    def validate_date(cls, value):
+        return iso_date(value) if value is not None else None
+
+
+class RunActionDismiss(Revision):
+    dismissed: bool = True
+
+
+class RunNoteCreate(Revision):
+    text: Text
+    segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
+
+
+class RunNoteUpdate(Revision):
+    text: Text
+    segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
+
+
 class TaskPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignmentState: Literal["accepted", "rejected"] | None = None
@@ -320,6 +348,10 @@ def build_run(body, imported=None, existing_tasks=None, on_progress=None):
         }
         for q in analysis["openQuestions"]
     ]
+    decisions = [
+        {**d, "id": d.get("id") or uid()}
+        for d in analysis["decisions"]
+    ]
     run = {
         "runId": run_id,
         "meetingId": meeting_id,
@@ -330,7 +362,7 @@ def build_run(body, imported=None, existing_tasks=None, on_progress=None):
         "participants": people,
         "segments": segments,
         "actions": actions,
-        "decisions": analysis["decisions"],
+        "decisions": decisions,
         "openQuestions": questions,
         "revision": 1,
         "stepVersion": 1,
@@ -874,8 +906,8 @@ def create_app(path=None):
                 "mode": r.get("mode", "manual"),
                 "phase": r.get("phase", "review"),
                 "segmentCount": len(r.get("segments", [])),
-                "actionCount": len(r.get("actions", [])),
-                "publishedCount": len([a for a in r.get("actions", []) if a.get("taskId")]),
+                "actionCount": len([a for a in r.get("actions", []) if not a.get("dismissed")]),
+                "publishedCount": len([a for a in r.get("actions", []) if a.get("taskId") and not a.get("dismissed")]),
                 "questionCount": len(r.get("openQuestions", [])),
             }
             for r in runs
@@ -1012,6 +1044,75 @@ def create_app(path=None):
         return store.change(
             member.owner, run_id, command.model_dump(), publish=True,
             members=eligible_assignees(member),
+        )
+
+    @app.post("/api/runs/{run_id}/actions")
+    def add_run_action(run_id: str, command: RunActionCreate, member: Member = writers):
+        body = command.model_dump()
+        members = eligible_assignees(member)
+        if body.get("assigneeUserId") is None or member.legacy:
+            body.pop("assigneeUserId", None)
+        elif body["assignee"] is None or not any(
+            m["id"] == body["assigneeUserId"] for m in members
+        ):
+            raise FlowError(
+                422, "Выберите исполнителя из участников команды.",
+                code="validation", fields={"assigneeUserId": "Участник не найден в команде."},
+            )
+        return store.add_action(member.owner, run_id, body, members=members)
+
+    @app.post("/api/runs/{run_id}/actions/{action_id}/dismiss")
+    def dismiss_run_action(run_id: str, action_id: str, command: RunActionDismiss, member: Member = writers):
+        return store.dismiss_action(member.owner, run_id, action_id, command.model_dump())
+
+    @app.post("/api/runs/{run_id}/decisions")
+    def add_run_decision(run_id: str, command: RunNoteCreate, member: Member = writers):
+        return store.add_decision(member.owner, run_id, command.model_dump())
+
+    @app.patch("/api/runs/{run_id}/decisions/{decision_id}")
+    def update_run_decision(run_id: str, decision_id: str, command: RunNoteUpdate, member: Member = writers):
+        return store.update_decision(member.owner, run_id, decision_id, command.model_dump())
+
+    @app.delete("/api/runs/{run_id}/decisions/{decision_id}")
+    def delete_run_decision(
+        run_id: str,
+        decision_id: str,
+        expectedRevision: int,
+        requestId: str,
+        member: Member = writers,
+    ):
+        if expectedRevision < 0 or not requestId.strip():
+            raise FlowError(422, "Укажите ревизию и идентификатор запроса.")
+        return store.delete_decision(
+            member.owner,
+            run_id,
+            decision_id,
+            {"expectedRevision": expectedRevision, "requestId": requestId.strip()},
+        )
+
+    @app.post("/api/runs/{run_id}/questions")
+    def add_run_question(run_id: str, command: RunNoteCreate, member: Member = writers):
+        return store.add_run_question(member.owner, run_id, command.model_dump())
+
+    @app.patch("/api/runs/{run_id}/questions/{question_id}")
+    def update_run_question(run_id: str, question_id: str, command: RunNoteUpdate, member: Member = writers):
+        return store.update_run_question(member.owner, run_id, question_id, command.model_dump())
+
+    @app.delete("/api/runs/{run_id}/questions/{question_id}")
+    def delete_run_question(
+        run_id: str,
+        question_id: str,
+        expectedRevision: int,
+        requestId: str,
+        member: Member = writers,
+    ):
+        if expectedRevision < 0 or not requestId.strip():
+            raise FlowError(422, "Укажите ревизию и идентификатор запроса.")
+        return store.delete_run_question(
+            member.owner,
+            run_id,
+            question_id,
+            {"expectedRevision": expectedRevision, "requestId": requestId.strip()},
         )
 
     @app.get("/api/sources/{meeting_id}")

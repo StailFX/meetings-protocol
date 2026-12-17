@@ -256,7 +256,7 @@ def _latest_runs_by_meeting(store, db, owner):
         mid = run.get("meetingId")
         if not mid:
             continue
-        actions = run.get("actions", [])
+        actions = [a for a in run.get("actions", []) if not a.get("dismissed")]
         published_count = sum(1 for a in actions if a.get("taskId"))
         info = {
             "runId": run["runId"],

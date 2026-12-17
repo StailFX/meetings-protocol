@@ -219,6 +219,240 @@ class Store:
             )
             return result
 
+    def mutate_run(self, owner, run_id, body, operation_name, mutator):
+        """Apply an idempotent, revision-checked structural edit to a protocol run."""
+        with self.transaction(owner) as db:
+            run = self.read_run(db, owner, run_id)
+            operation = f"{operation_name}:{run_id}"
+            fingerprint, previous = self.receipt(db, owner, body, operation)
+            if previous is not None:
+                return previous
+            if run["revision"] != body["expectedRevision"]:
+                raise FlowError(409, "Черновик изменился. Откройте актуальную версию.")
+
+            saver = self.saver(db)
+            was_published = run.get("phase") == "published"
+
+            if not was_published:
+                def apply_command(command):
+                    with saver.lock:
+                        mutator(db, run, command["body"])
+                    run["revision"] += 1
+                    run["stepVersion"] = run["revision"]
+                    run["phase"] = phase(run["actions"])
+                    return review_state(run)
+
+                drive_review(saver, run, {"body": body}, apply_command)
+            else:
+                mutator(db, run, body)
+                run["revision"] += 1
+                run["stepVersion"] = run["revision"]
+                run["phase"] = phase(run["actions"])
+                # Re-sync durable LangGraph checkpoint cleanly after reopening or amending a published run.
+                saver.delete_thread(run_id)
+                drive_review(saver, run)
+
+            self.execute(db, "UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(run)),
+            )
+            return run
+
+    def add_action(self, owner, run_id, body, members=None):
+        def _mutate(db, run, payload):
+            assignee = payload.get("assignee")
+            assignee_user_id = payload.get("assigneeUserId")
+            if assignee is not None:
+                matched = match_person(assignee, run["participants"])
+                if matched is None:
+                    # Allow assigning to a valid team member even if not originally listed as speaker.
+                    if assignee_user_id and members:
+                        team_member = next((m for m in members if m["id"] == assignee_user_id), None)
+                        if team_member:
+                            matched = team_member["name"]
+                            run["participants"] = dedupe_people([*run["participants"], matched])
+                    if matched is None:
+                        raise FlowError(422, "Выберите исполнителя из участников встречи.")
+                assignee = matched
+            seg_id = (payload.get("segmentId") or "").strip()
+            quote = (payload.get("quote") or "").strip()
+            if seg_id:
+                seg = next((s for s in run.get("segments", []) if s["id"] == seg_id), None)
+                if not seg:
+                    raise FlowError(422, "Реплика не найдена в расшифровке.")
+                if not quote:
+                    quote = seg["text"]
+            action = {
+                "id": uid(),
+                "title": payload["title"],
+                "assignee": assignee,
+                "dueDate": payload.get("dueDate"),
+                "segmentId": seg_id,
+                "quote": quote,
+                "taskId": None,
+                "origins": {"title": "manual", "assignee": "manual", "dueDate": "manual"},
+            }
+            if assignee_user_id and assignee is not None:
+                action["assigneeUserId"] = assignee_user_id
+            run["actions"].append(action)
+
+        return self.mutate_run(owner, run_id, body, "add_action", _mutate)
+
+    def dismiss_action(self, owner, run_id, action_id, body):
+        def _mutate(db, run, payload):
+            action = next((a for a in run["actions"] if a["id"] == action_id), None)
+            if not action:
+                raise FlowError(404, "Поручение не найдено.")
+            if action.get("taskId"):
+                raise FlowError(409, "Опубликованное поручение нельзя отклонить в протоколе.")
+            if payload.get("dismissed", True):
+                action["dismissed"] = True
+            else:
+                action.pop("dismissed", None)
+
+        return self.mutate_run(owner, run_id, body, f"dismiss_action:{action_id}", _mutate)
+
+    def add_decision(self, owner, run_id, body):
+        def _mutate(db, run, payload):
+            seg_id = (payload.get("segmentId") or "").strip()
+            if seg_id and not any(s["id"] == seg_id for s in run.get("segments", [])):
+                raise FlowError(422, "Реплика не найдена в расшифровке.")
+            run.setdefault("decisions", []).append(
+                {"id": uid(), "text": payload["text"], "segmentId": seg_id}
+            )
+
+        return self.mutate_run(owner, run_id, body, "add_decision", _mutate)
+
+    def update_decision(self, owner, run_id, decision_id, body):
+        def _mutate(db, run, payload):
+            decisions = run.setdefault("decisions", [])
+            target = None
+            for idx, item in enumerate(decisions):
+                if item.get("id") == decision_id or (not item.get("id") and f"d-{idx}" == decision_id):
+                    target = item
+                    break
+            if target is None:
+                raise FlowError(404, "Решение не найдено.")
+            if not target.get("id"):
+                target["id"] = uid()
+            target["text"] = payload["text"]
+            if "segmentId" in payload and payload["segmentId"] is not None:
+                seg_id = payload["segmentId"].strip()
+                if seg_id and not any(s["id"] == seg_id for s in run.get("segments", [])):
+                    raise FlowError(422, "Реплика не найдена в расшифровке.")
+                target["segmentId"] = seg_id
+
+        return self.mutate_run(owner, run_id, body, f"update_decision:{decision_id}", _mutate)
+
+    def delete_decision(self, owner, run_id, decision_id, body):
+        def _mutate(db, run, payload):
+            decisions = run.setdefault("decisions", [])
+            keep = []
+            removed = False
+            for idx, item in enumerate(decisions):
+                if not removed and (
+                    item.get("id") == decision_id or (not item.get("id") and f"d-{idx}" == decision_id)
+                ):
+                    removed = True
+                    continue
+                keep.append(item)
+            if not removed:
+                raise FlowError(404, "Решение не найдено.")
+            run["decisions"] = keep
+
+        return self.mutate_run(owner, run_id, body, f"delete_decision:{decision_id}", _mutate)
+
+    def add_run_question(self, owner, run_id, body):
+        def _mutate(db, run, payload):
+            seg_id = (payload.get("segmentId") or "").strip()
+            quote = ""
+            if seg_id:
+                seg = next((s for s in run.get("segments", []) if s["id"] == seg_id), None)
+                if not seg:
+                    raise FlowError(422, "Реплика не найдена в расшифровке.")
+                quote = seg["text"]
+            meeting_title = run.get("meetingTitle") or f"Встреча {run['meetingDate']}"
+            question = {
+                "id": uid(),
+                "text": payload["text"],
+                "segmentId": seg_id,
+                "quote": quote,
+                "status": "open",
+                "revision": 1,
+                "meetingId": run["meetingId"],
+                "meetingTitle": meeting_title,
+                "runId": run["runId"],
+                "sourceRevisionId": run["sourceRevisionId"],
+            }
+            if seg_id:
+                question["source"] = {"meetingId": run["meetingId"], "segmentId": seg_id}
+            run.setdefault("openQuestions", []).append(question)
+            # If the run already has published tasks, sync the new question straight into Followup.
+            if any(a.get("taskId") for a in run.get("actions", [])):
+                normalized = _normalize_question(question, run)
+                self.execute(
+                    db,
+                    "INSERT INTO questions(id,owner,data) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                    (normalized["id"], owner, encode(normalized)),
+                )
+
+        return self.mutate_run(owner, run_id, body, "add_question", _mutate)
+
+    def update_run_question(self, owner, run_id, question_id, body):
+        def _mutate(db, run, payload):
+            questions = run.setdefault("openQuestions", [])
+            target = next((q for q in questions if q.get("id") == question_id), None)
+            if target is None:
+                raise FlowError(404, "Открытый вопрос не найден.")
+            target["text"] = payload["text"]
+            if "segmentId" in payload and payload["segmentId"] is not None:
+                seg_id = payload["segmentId"].strip()
+                if seg_id:
+                    seg = next((s for s in run.get("segments", []) if s["id"] == seg_id), None)
+                    if not seg:
+                        raise FlowError(422, "Реплика не найдена в расшифровке.")
+                    target["segmentId"] = seg_id
+                    target["quote"] = seg["text"]
+                    target["source"] = {"meetingId": run["meetingId"], "segmentId": seg_id}
+                else:
+                    target["segmentId"] = ""
+                    target["quote"] = ""
+                    target.pop("source", None)
+            row = self.execute(
+                db, "SELECT data FROM questions WHERE owner=? AND id=?", (owner, question_id)
+            ).fetchone()
+            if row:
+                stored = json.loads(row[0])
+                stored["text"] = target["text"]
+                stored["segmentId"] = target.get("segmentId", "")
+                stored["quote"] = target.get("quote", "")
+                if target.get("source"):
+                    stored["source"] = target["source"]
+                else:
+                    stored.pop("source", None)
+                self.execute(
+                    db,
+                    "UPDATE questions SET data=? WHERE owner=? AND id=?",
+                    (encode(stored), owner, question_id),
+                )
+
+        return self.mutate_run(owner, run_id, body, f"update_question:{question_id}", _mutate)
+
+    def delete_run_question(self, owner, run_id, question_id, body):
+        def _mutate(db, run, payload):
+            questions = run.setdefault("openQuestions", [])
+            remaining = [q for q in questions if q.get("id") != question_id]
+            if len(remaining) == len(questions):
+                raise FlowError(404, "Открытый вопрос не найден.")
+            run["openQuestions"] = remaining
+            self.execute(
+                db, "DELETE FROM questions WHERE owner=? AND id=?", (owner, question_id)
+            )
+
+        return self.mutate_run(owner, run_id, body, f"delete_question:{question_id}", _mutate)
+
     @staticmethod
     def edit(run, body):
         action = next((a for a in run["actions"] if a["id"] == body["actionId"]), None)
@@ -226,6 +460,8 @@ class Store:
             raise FlowError(404, "Поручение не найдено.")
         if action["taskId"]:
             raise FlowError(409, "Поручение уже опубликовано.")
+        if action.get("dismissed"):
+            raise FlowError(409, "Сначала верните отклонённое поручение в протокол.")
         assignee = body["assignee"]
         if assignee is not None:
             assignee = match_person(assignee, run["participants"])
@@ -256,6 +492,8 @@ class Store:
             )
         if any(a["taskId"] for a in selected):
             raise FlowError(409, "Часть выбранных поручений уже опубликована.")
+        if any(a.get("dismissed") for a in selected):
+            raise FlowError(422, "Нельзя опубликовать отклонённое поручение.")
         for a in selected:
             a["taskId"] = uid()
             meeting_title = run.get("meetingTitle") or f"Встреча {run['meetingDate']}"
@@ -279,7 +517,7 @@ class Store:
                 "assignmentState": "pending",
                 "status": "todo",
                 "revision": 1,
-                "source": {"meetingId": run["meetingId"], "segmentId": a["segmentId"]},
+                **({"source": {"meetingId": run["meetingId"], "segmentId": a["segmentId"]}} if a.get("segmentId") else {}),
             }
             assignee_user = _assignee_user(a, members)
             if assignee_user:
@@ -1216,8 +1454,9 @@ def _normalize_question(question, run=None):
 
 
 def phase(actions):
-    drafts = [a for a in actions if not a["taskId"]]
-    if actions and not drafts:
+    active = [a for a in actions if not a.get("dismissed")]
+    drafts = [a for a in active if not a["taskId"]]
+    if active and not drafts:
         return "published"
     if any(not all(a[k] for k in ("title", "assignee", "dueDate")) for a in drafts):
         return "awaiting_clarification"
