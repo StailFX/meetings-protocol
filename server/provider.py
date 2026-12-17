@@ -438,9 +438,11 @@ def _build_chunk_messages(
     repair_feedback=None,
     previous_raw=None,
 ):
+    meeting_weekday = WEEKDAYS_NOMINATIVE[date.fromisoformat(meeting_date).weekday()]
     user_payload = json.dumps(
         {
             "meeting_date": meeting_date,
+            "meeting_weekday": meeting_weekday,
             "time_zone": time_zone,
             "participants": participants,
             "segments": chunk,
@@ -496,11 +498,39 @@ WEEKDAYS = "понедельник вторник среду четверг пя
 WEEKDAYS_DATIVE = (
     "понедельнику вторнику среде четвергу пятнице субботе воскресенью".split()
 )
+WEEKDAYS_GENITIVE = (
+    "понедельника вторника среды четверга пятницы субботы воскресенья".split()
+)
+WEEKDAYS_NOMINATIVE = (
+    "понедельник вторник среда четверг пятница суббота воскресенье".split()
+)
 WEEKDAYS_NOMINATIVE_ALT = {
     "среда": 2,
     "пятница": 4,
     "суббота": 5,
 }
+
+
+def _weekday_index(word):
+    if word in WEEKDAYS:
+        return WEEKDAYS.index(word)
+    if word in WEEKDAYS_DATIVE:
+        return WEEKDAYS_DATIVE.index(word)
+    if word in WEEKDAYS_GENITIVE:
+        return WEEKDAYS_GENITIVE.index(word)
+    if word in WEEKDAYS_NOMINATIVE:
+        return WEEKDAYS_NOMINATIVE.index(word)
+    return WEEKDAYS_NOMINATIVE_ALT.get(word)
+
+
+def _roll_year_if_near(meeting_day, month, day):
+    candidate = date(meeting_day.year, month, day)
+    if candidate >= meeting_day:
+        return candidate
+    next_year = date(meeting_day.year + 1, month, day)
+    if (next_year - meeting_day).days <= 120:
+        return next_year
+    return None
 
 
 def resolve_date(phrase, meeting_day):
@@ -509,20 +539,32 @@ def resolve_date(phrase, meeting_day):
         return None
     value = phrase.casefold().strip().rstrip(".,!").strip()
     value = re.sub(r"\s+", " ", value)
+    # Strip trailing time-of-day qualifiers ("до среды 18:00", "в среду утром", "завтра до 15:00").
+    value = re.sub(
+        r"\s+(?:(?:до|к|ко|в|во)\s+)?\d{1,2}:\d{2}(?:\s*(?:мск|utc))?$",
+        "",
+        value,
+    )
+    value = re.sub(
+        r"\s+(?:утром|днём|днем|вечером|к утру|к обеду|к вечеру|до обеда|до вечера)$",
+        "",
+        value,
+    ).strip()
     if value in ("сегодня", "завтра", "послезавтра"):
         return (
             meeting_day
             + timedelta(days=("сегодня", "завтра", "послезавтра").index(value))
         ).isoformat()
     value = re.sub(r"^(?:к|ко|в|во|до|на)\s+", "", value)
+    value = re.sub(r"^(?:утру|обеду|вечеру|концу|началу)\s+", "", value)
     if value in ("сегодня", "завтра", "послезавтра"):
         return (
             meeting_day
             + timedelta(days=("сегодня", "завтра", "послезавтра").index(value))
         ).isoformat()
-    if value in ("концу дня", "конца дня", "конец дня"):
+    if value in ("концу дня", "конца дня", "конец дня", "дня"):
         return meeting_day.isoformat()
-    if value in ("концу недели", "конца недели", "конец недели"):
+    if value in ("концу недели", "конца недели", "конец недели", "недели"):
         if meeting_day.weekday() <= 4:
             return (meeting_day + timedelta(days=4 - meeting_day.weekday())).isoformat()
         return None
@@ -542,25 +584,21 @@ def resolve_date(phrase, meeting_day):
         r"(?:следующий|следующую|следующее|следующему|следующей)\s+([а-яё]+)", value
     )
     if next_wd:
-        wd = next_wd[1]
-        if wd in WEEKDAYS:
-            target = WEEKDAYS.index(wd)
-        elif wd in WEEKDAYS_DATIVE:
-            target = WEEKDAYS_DATIVE.index(wd)
-        elif wd in WEEKDAYS_NOMINATIVE_ALT:
-            target = WEEKDAYS_NOMINATIVE_ALT[wd]
-        else:
-            target = None
+        target = _weekday_index(next_wd[1])
         if target is not None:
             return (
                 meeting_day + timedelta(days=(7 - meeting_day.weekday()) + target)
             ).isoformat()
-    if value in WEEKDAYS or value in WEEKDAYS_DATIVE:
-        weekdays = WEEKDAYS if value in WEEKDAYS else WEEKDAYS_DATIVE
-        return (
-            meeting_day
-            + timedelta(days=(weekdays.index(value) - meeting_day.weekday()) % 7)
-        ).isoformat()
+    near_wd = re.fullmatch(
+        r"(?:(?:ближайший|ближайшую|ближайшему|ближайшей|этот|эту|этому|этой)\s+)?([а-яё]+)",
+        value,
+    )
+    if near_wd:
+        target = _weekday_index(near_wd[1])
+        if target is not None:
+            return (
+                meeting_day + timedelta(days=(target - meeting_day.weekday()) % 7)
+            ).isoformat()
     try:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
             return date.fromisoformat(value).isoformat()
@@ -571,10 +609,8 @@ def resolve_date(phrase, meeting_day):
         short_num = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", value)
         if short_num:
             day, month = map(int, short_num.groups())
-            result = date(meeting_day.year, month, day)
-            if result < meeting_day:
-                return None
-            return result.isoformat()
+            result = _roll_year_if_near(meeting_day, month, day)
+            return result.isoformat() if result else None
         ordinal = re.fullmatch(r"(\d{1,2})(?:-?(?:го|му|е)|\s+числа)", value)
         if ordinal:
             day = int(ordinal[1])
@@ -586,11 +622,12 @@ def resolve_date(phrase, meeting_day):
             r"(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4})(?:\s+(?:года|г))?)?", value
         )
         if written and written[2] in MONTHS:
-            year = int(written[3]) if written[3] else meeting_day.year
-            result = date(year, MONTHS.index(written[2]) + 1, int(written[1]))
-            if not written[3] and result < meeting_day:
-                return None
-            return result.isoformat()
+            month = MONTHS.index(written[2]) + 1
+            day = int(written[1])
+            if written[3]:
+                return date(int(written[3]), month, day).isoformat()
+            result = _roll_year_if_near(meeting_day, month, day)
+            return result.isoformat() if result else None
     except ValueError:
         pass
     return None

@@ -851,6 +851,14 @@ def create_app(path=None):
     def get_meeting(meeting_id: str, sourceRevisionId: str | None = None, member: Member = readers):
         return imports.get_meeting(store, member.owner, meeting_id, sourceRevisionId)
 
+    @app.patch("/api/meetings/{meeting_id}")
+    def patch_meeting(meeting_id: str, patch: imports.MeetingMetadataPatch, member: Member = writers):
+        return imports.update_meeting_metadata(store, member.owner, meeting_id, patch)
+
+    @app.delete("/api/meetings/{meeting_id}")
+    def delete_meeting(meeting_id: str, member: Member = writers):
+        return imports.delete_meeting(store, member.owner, meeting_id)
+
     @app.get("/api/runs")
     def list_runs(member: Member = readers):
         runs = store.list_runs(member.owner)

@@ -160,6 +160,7 @@ class MeetingImport(StrictModel):
     meetingDate: str
     timeZone: Short
     participants: list[Short] = Field(max_length=100)
+    agendaId: Short | None = None
     transcript: Transcript
 
     @model_validator(mode="after")
@@ -191,6 +192,41 @@ class MeetingImport(StrictModel):
         return self
 
 
+class MeetingMetadataPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    meetingDate: str | None = None
+    timeZone: Short | None = None
+    participants: list[Short] | None = Field(default=None, max_length=100)
+    agendaId: Short | None = None
+    archived: bool | None = None
+
+    @model_validator(mode="after")
+    def check_patch(self):
+        if self.title is not None:
+            self.title = self.title.strip()
+            if not self.title:
+                raise ValueError("Укажите название встречи.")
+        if self.meetingDate is not None:
+            if date.fromisoformat(self.meetingDate).isoformat() != self.meetingDate:
+                raise ValueError("Укажите дату в формате ГГГГ-ММ-ДД.")
+        if self.timeZone is not None:
+            try:
+                ZoneInfo(self.timeZone)
+            except (ValueError, ZoneInfoNotFoundError):
+                raise ValueError("Неизвестный часовой пояс.") from None
+        if self.participants is not None:
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for participant in self.participants:
+                key = participant.strip().casefold()
+                if key and key not in seen:
+                    seen.add(key)
+                    deduped.append(participant.strip())
+            self.participants = deduped
+        return self
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS imported_revisions(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, meeting_id TEXT NOT NULL,
@@ -212,13 +248,47 @@ def find_revision(store, db, owner, meeting_id, revision_id=None):
     return json.loads(row[0]) if row else None
 
 
+def _latest_runs_by_meeting(store, db, owner):
+    rows = store.execute(db, "SELECT data FROM runs WHERE owner=?", (owner,)).fetchall()
+    by_meeting: dict[str, list[dict]] = {}
+    for (raw,) in rows:
+        run = json.loads(raw)
+        mid = run.get("meetingId")
+        if not mid:
+            continue
+        actions = run.get("actions", [])
+        published_count = sum(1 for a in actions if a.get("taskId"))
+        info = {
+            "runId": run["runId"],
+            "phase": run.get("phase", "review"),
+            "actionCount": len(actions),
+            "publishedCount": published_count,
+            "sourceRevisionId": run.get("sourceRevisionId"),
+        }
+        by_meeting.setdefault(mid, []).append(info)
+    return by_meeting
+
+
+def _pick_latest_run(candidates, source_revision_id):
+    if not candidates:
+        return None
+    for item in reversed(candidates):
+        if item.get("sourceRevisionId") == source_revision_id:
+            return item
+    return candidates[-1]
+
+
 def get_meeting(store, owner, meeting_id, revision_id=None):
     from .store import FlowError
 
     with closing(store.connect()) as db:
         saved = find_revision(store, db, owner, meeting_id, revision_id)
-    if not saved:
-        raise FlowError(404, "Встреча или редакция не найдена.")
+        if not saved:
+            raise FlowError(404, "Встреча или редакция не найдена.")
+        runs_map = _latest_runs_by_meeting(store, db, owner)
+        latest_run = _pick_latest_run(runs_map.get(meeting_id), saved.get("sourceRevisionId"))
+        if latest_run is not None:
+            saved = dict(saved, latestRun=latest_run)
     return saved
 
 
@@ -234,9 +304,119 @@ def list_meetings(store, owner):
             (owner,),
         )
         summaries = [json.loads(row[0]) for row in result]
+        runs_map = _latest_runs_by_meeting(store, db, owner)
+    enriched = []
+    for item in summaries:
+        latest_run = _pick_latest_run(runs_map.get(item["id"]), item.get("sourceRevisionId"))
+        if latest_run is not None:
+            item = dict(item, latestRun=latest_run)
+        enriched.append(item)
     return sorted(
-        summaries, key=lambda row: (row["updatedAt"], row["id"]), reverse=True
+        enriched, key=lambda row: (row["updatedAt"], row["id"]), reverse=True
     )
+
+
+def update_meeting_metadata(store, owner, meeting_id, patch: MeetingMetadataPatch):
+    from .store import FlowError, encode
+
+    changes = patch.model_dump(exclude_unset=True)
+    with store.transaction(owner) as db:
+        row = store.execute(
+            db,
+            "SELECT id, summary, data FROM imported_revisions WHERE owner=? AND meeting_id=? "
+            "ORDER BY revision DESC LIMIT 1",
+            (owner, meeting_id),
+        ).fetchone()
+        if not row:
+            raise FlowError(404, "Встреча не найдена.")
+        rev_id, raw_summary, raw_data = row
+        summary = json.loads(raw_summary)
+        data = json.loads(raw_data)
+        now = datetime.now(timezone.utc).isoformat()
+        for field in ("title", "meetingDate", "timeZone", "participants", "agendaId", "archived"):
+            if field not in changes:
+                continue
+            value = changes[field]
+            if field == "archived" and not value:
+                summary.pop("archived", None)
+                data.pop("archived", None)
+            elif field == "agendaId" and value is None:
+                summary.pop("agendaId", None)
+                data.pop("agendaId", None)
+            else:
+                summary[field] = value
+                data[field] = value
+        summary["updatedAt"] = now
+        data["updatedAt"] = now
+        store.execute(
+            db,
+            "UPDATE imported_revisions SET summary=?, data=? WHERE id=? AND owner=?",
+            (encode(summary), encode(data), rev_id, owner),
+        )
+        # Keep linked draft runs in sync with edited title/date/timeZone/participants.
+        run_rows = store.execute(db, "SELECT id, data FROM runs WHERE owner=?", (owner,)).fetchall()
+        for run_id, raw_run in run_rows:
+            run = json.loads(raw_run)
+            if run.get("meetingId") != meeting_id:
+                continue
+            touched = False
+            if "title" in changes:
+                run["meetingTitle"] = changes["title"]
+                touched = True
+            if "meetingDate" in changes:
+                run["meetingDate"] = changes["meetingDate"]
+                touched = True
+            if "timeZone" in changes:
+                run["timeZone"] = changes["timeZone"]
+                touched = True
+            if "participants" in changes:
+                run["participants"] = changes["participants"]
+                touched = True
+            if touched:
+                store.execute(
+                    db, "UPDATE runs SET data=? WHERE id=? AND owner=?", (encode(run), run_id, owner)
+                )
+        runs_map = _latest_runs_by_meeting(store, db, owner)
+        latest_run = _pick_latest_run(runs_map.get(meeting_id), data.get("sourceRevisionId"))
+        if latest_run is not None:
+            data = dict(data, latestRun=latest_run)
+        return data
+
+
+def delete_meeting(store, owner, meeting_id):
+    from .store import FlowError
+
+    with store.transaction(owner) as db:
+        exists = store.execute(
+            db,
+            "SELECT 1 FROM imported_revisions WHERE owner=? AND meeting_id=? LIMIT 1",
+            (owner, meeting_id),
+        ).fetchone()
+        if not exists:
+            raise FlowError(404, "Встреча не найдена.")
+        run_rows = store.execute(db, "SELECT id, data FROM runs WHERE owner=?", (owner,)).fetchall()
+        linked_run_ids = {
+            run_id for run_id, raw in run_rows if json.loads(raw).get("meetingId") == meeting_id
+        }
+        task_rows = store.execute(
+            db, "SELECT run_id, data FROM tasks WHERE owner=?", (owner,)
+        ).fetchall()
+        for task_run_id, raw_task in task_rows:
+            task = json.loads(raw_task)
+            if task.get("meetingId") == meeting_id or (task_run_id and task_run_id in linked_run_ids):
+                raise FlowError(
+                    409,
+                    "У встречи есть опубликованные поручения — её можно перенести в архив, но нельзя удалить.",
+                    code="meeting_has_tasks",
+                )
+        store.execute(
+            db,
+            "DELETE FROM imported_revisions WHERE owner=? AND meeting_id=?",
+            (owner, meeting_id),
+        )
+        for run_id in linked_run_ids:
+            store.execute(db, "DELETE FROM runs WHERE owner=? AND id=?", (owner, run_id))
+    return {"deleted": True, "meetingId": meeting_id}
 
 
 def save_meeting(store, owner, cmd):
@@ -268,6 +448,11 @@ def save_meeting(store, owner, cmd):
             updatedAt=now,
             revision=latest["revision"] + 1 if latest else 1,
         )
+        agenda_id = body.get("agendaId") if "agendaId" in body else (latest.get("agendaId") if latest else None)
+        if agenda_id:
+            summary["agendaId"] = agenda_id
+        if latest and latest.get("archived"):
+            summary["archived"] = True
         transcript = body["transcript"]
         for i, seg in enumerate(transcript["segments"], 1):
             seg["id"] = f"{rid}:s{i}"

@@ -229,6 +229,29 @@ class TranscriptionService:
     def get(self, owner, job_id):
         return self.view(self._get(owner, job_id))
 
+    def list_jobs(self, owner):
+        rows = self._rows("owner=?", (owner,))
+        items = []
+        for job in reversed(rows):
+            if job.get("import"):
+                continue
+            item = {
+                "jobId": job["id"],
+                "status": job["status"],
+                "progress": job.get("progress", 0),
+                "stage": job.get("stage", "queue"),
+                "fileName": job.get("fileName"),
+                "durationMs": job.get("durationMs"),
+                "createdAt": job.get("createdAt"),
+                "updatedAt": job.get("updatedAt"),
+            }
+            if job["status"] == "done" and isinstance(job.get("result"), dict):
+                item["segmentCount"] = len(job["result"].get("segments", []))
+            if job.get("error"):
+                item["error"] = job["error"]
+            items.append(item)
+        return items
+
     def delete(self, owner, job_id):
         job = self._get(owner, job_id)
         if job["status"] == "processing" and self.asr is not None:
@@ -545,6 +568,10 @@ def build_router(store, owner, *, asr=None, audio_dir=None, start_dispatcher=Non
             final.unlink(missing_ok=True)
             raise FlowError(422, "Запись длиннее 3 часов. Разделите её на части.", code="too_long")
         return await run_in_threadpool(service.create, user, job_id, file, name, size, audio_format, duration)
+
+    @router.get("")
+    def list_all(user=Depends(owner)):
+        return {"jobs": service.list_jobs(user)}
 
     @router.get("/{job_id}")
     def status(job_id: str, user=Depends(owner)):

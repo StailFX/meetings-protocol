@@ -219,6 +219,93 @@ class Imports(unittest.TestCase):
         source["words"][0]["endMs"] = 2
         self.assertEqual(self.client.post("/api/meetings", json=body).status_code, 422)
 
+    def test_metadata_patch_archive_delete_and_latest_run_link(self):
+        saved = self.save(dict(import_body(), agendaId="ag-1"))
+        mid, rid = saved["id"], saved["sourceRevisionId"]
+        self.assertEqual(saved["agendaId"], "ag-1")
+
+        # Edit metadata without creating a new sourceRevisionId.
+        patched = self.client.patch(
+            f"/api/meetings/{mid}",
+            json={
+                "title": "Обновлённое название",
+                "meetingDate": "2026-12-18",
+                "participants": ["Анна", "Олег"],
+            },
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        body = patched.json()
+        self.assertEqual(body["sourceRevisionId"], rid)
+        self.assertEqual(body["revision"], 1)
+        self.assertEqual(body["title"], "Обновлённое название")
+        self.assertEqual(body["meetingDate"], "2026-12-18")
+        self.assertEqual(body["participants"], ["Анна", "Олег"])
+
+        # Archive & unarchive.
+        archived = self.client.patch(f"/api/meetings/{mid}", json={"archived": True})
+        self.assertEqual(archived.status_code, 200, archived.text)
+        self.assertTrue(archived.json()["archived"])
+        listed = self.client.get("/api/meetings").json()["meetings"]
+        self.assertTrue(listed[0]["archived"])
+        unarchived = self.client.patch(f"/api/meetings/{mid}", json={"archived": False})
+        self.assertEqual(unarchived.status_code, 200)
+        self.assertFalse(unarchived.json().get("archived", False))
+
+        # Start a protocol run and verify latestRun persists on GET /api/meetings and GET /api/meetings/{id}.
+        run = self.client.post(
+            "/api/runs",
+            json=dict(
+                requestId="run-link",
+                mode="manual",
+                transcript="Анна: сверю макет.",
+                participants=["Анна", "Олег"],
+                timeZone="Europe/Moscow",
+                meetingTitle="Обновлённое название",
+                meetingDate="2026-12-18",
+                meetingId=mid,
+                sourceRevisionId=rid,
+            ),
+        ).json()
+        listing = self.client.get("/api/meetings").json()["meetings"][0]
+        self.assertEqual(listing["latestRun"]["runId"], run["runId"])
+        self.assertEqual(listing["latestRun"]["publishedCount"], 0)
+        self.assertEqual(listing["latestRun"]["actionCount"], 1)
+        detail = self.client.get(f"/api/meetings/{mid}").json()
+        self.assertEqual(detail["latestRun"]["runId"], run["runId"])
+
+        # Publish a task -> DELETE meeting must be blocked with 409 meeting_has_tasks.
+        action_id = run["actions"][0]["id"]
+        self.assertEqual(
+            self.client.post(
+                f"/api/runs/{run['runId']}/answer",
+                json={
+                    "requestId": "ans-1",
+                    "expectedRevision": 1,
+                    "actionId": action_id,
+                    "title": "Сверить макет",
+                    "assignee": "Анна",
+                    "dueDate": "2026-12-23",
+                },
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/runs/{run['runId']}/publish",
+                json={"requestId": "pub-1", "expectedRevision": 2, "proposalIds": [action_id]},
+            ).status_code,
+            200,
+        )
+        blocked = self.client.delete(f"/api/meetings/{mid}")
+        self.assertEqual((blocked.status_code, blocked.json()["code"]), (409, "meeting_has_tasks"))
+
+        # A draft meeting without published tasks can be deleted cleanly.
+        draft = self.save(dict(import_body(), requestId="draft-del", title="Черновик"))
+        deleted = self.client.delete(f"/api/meetings/{draft['id']}")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertTrue(deleted.json()["deleted"])
+        self.assertEqual(self.client.get(f"/api/meetings/{draft['id']}").status_code, 404)
+
     def test_seed_demo_populates_imported_meetings_idempotently(self):
         self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)
         self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)

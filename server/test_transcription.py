@@ -86,6 +86,43 @@ class TranscriptionApi(unittest.TestCase):
         self.app, self.service = self.make_app()
         self.client = self.session()
 
+    def test_list_transcription_jobs_shows_active_and_done_excludes_imported(self):
+        uploaded = self.client.post(
+            "/api/transcriptions",
+            files={"file": ("standup.wav", WAV, "audio/wav")},
+        )
+        self.assertEqual(uploaded.status_code, 202, uploaded.text)
+        job_id = uploaded.json()["jobId"]
+
+        listed = self.client.get("/api/transcriptions")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        jobs = listed.json()["jobs"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual((jobs[0]["jobId"], jobs[0]["status"], jobs[0]["fileName"]), (job_id, "queued", "standup.wav"))
+
+        # Another session cannot see this owner's transcription drafts.
+        other = self.session()
+        self.assertEqual(other.get("/api/transcriptions").json()["jobs"], [])
+
+        # Complete and import -> disappears from active draft list.
+        self.service.tick()
+        self.asr.remote[job_id] = {"status": "done", "progress": 100, "result": asr_result()}
+        self.service.tick()
+        done_jobs = self.client.get("/api/transcriptions").json()["jobs"]
+        self.assertEqual((done_jobs[0]["status"], done_jobs[0]["segmentCount"]), ("done", 2))
+
+        imported = self.client.post(
+            f"/api/transcriptions/{job_id}/import",
+            json={
+                "title": "Стендап",
+                "meetingDate": "2026-12-18",
+                "timeZone": "Europe/Moscow",
+                "participants": ["Олег"],
+            },
+        )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(self.client.get("/api/transcriptions").json()["jobs"], [])
+
     def make_app(self):
         captured = {}
         original = transcription.build_router

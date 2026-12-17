@@ -204,6 +204,37 @@ class ProviderTests(unittest.TestCase):
         # Weekend "до конца недели" is ambiguous and returns None.
         self.assertIsNone(provider.resolve_date("до конца недели", date(2026, 12, 12)))
 
+    def test_calendar_real_date_russian_weekdays_and_year_rollover(self):
+        from datetime import date
+
+        # Friday 2026-12-18 -> nearest Wednesday is 2026-12-23.
+        friday = date(2026, 12, 18)
+        for expression, expected in (
+            ("к среде", "2026-12-23"),
+            ("до среды", "2026-12-23"),
+            ("в среду", "2026-12-23"),
+            ("среда", "2026-12-23"),
+            ("в ближайшую среду", "2026-12-23"),
+            ("до среды 18:00", "2026-12-23"),
+            ("в среду утром", "2026-12-23"),
+            ("к вечеру среды", "2026-12-23"),
+            ("до пятницы", "2026-12-18"),
+            ("в следующую пятницу", "2026-12-25"),
+            ("до понедельника", "2026-12-21"),
+            ("к 5 января", "2027-01-05"),
+            ("до 10.01", "2027-01-10"),
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(provider.resolve_date(expression, friday), expected)
+        messages, _ = provider._build_chunk_messages(
+            [{"id": "s1", "text": "Анна: смету к среде"}],
+            "2026-12-18",
+            "Europe/Moscow",
+            ["Анна"],
+        )
+        payload = json.loads(messages[1]["content"])
+        self.assertEqual(payload["meeting_weekday"], "пятница")
+
     def test_oauth_token_cache_and_401_refresh(self):
         calls = []
 
