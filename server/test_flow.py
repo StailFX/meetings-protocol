@@ -761,3 +761,101 @@ class FlowTest(unittest.TestCase):
         )
         self.assertEqual(q1_rm.status_code, 200, q1_rm.text)
         self.assertEqual(len(self.client.get("/api/questions").json()["questions"]), 1)
+
+    def test_manual_task_create_edit_reject_reason_back_to_todo_archive_and_activity(self):
+        # Create manual task assigned to another person -> pending
+        created = self.client.post(
+            "/api/tasks",
+            json={
+                "requestId": "manual-t1",
+                "actor": "Олег",
+                "title": "Сверить тарифы с контрагентом",
+                "assignee": "Анна",
+                "dueDate": "2026-12-23",
+                "notes": "Уточнить скидку за год",
+                "externalRef": {"provider": "linear", "key": "REP-42", "url": "https://linear.app/rep/issue/REP-42"},
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        task = created.json()
+        self.assertEqual(task["assignmentState"], "pending")
+        self.assertEqual(task["meetingId"], "manual")
+        self.assertEqual(task["notes"], "Уточнить скидку за год")
+        self.assertEqual(task["externalRef"]["key"], "REP-42")
+        self.assertEqual(task["activity"][0]["type"], "created")
+        # Idempotent replay
+        self.assertEqual(
+            self.client.post(
+                "/api/tasks",
+                json={
+                    "requestId": "manual-t1",
+                    "actor": "Олег",
+                    "title": "Сверить тарифы с контрагентом",
+                    "assignee": "Анна",
+                    "dueDate": "2026-12-23",
+                    "notes": "Уточнить скидку за год",
+                    "externalRef": {"provider": "linear", "key": "REP-42", "url": "https://linear.app/rep/issue/REP-42"},
+                },
+            ).json(),
+            task,
+        )
+
+        # Reject with reason on a second task
+        t2 = self.client.post(
+            "/api/tasks",
+            json={"requestId": "manual-t2", "actor": "Олег", "title": "Лишняя задача", "assignee": "Анна"},
+        ).json()
+        rej = self.client.post(
+            f"/api/tasks/{t2['id']}",
+            json={
+                "requestId": "rej-t2",
+                "expectedRevision": 1,
+                "actor": "Анна",
+                "patch": {"assignmentState": "rejected", "rejectionReason": "Этим занимается юридический отдел"},
+            },
+        )
+        self.assertEqual(rej.status_code, 200, rej.text)
+        self.assertEqual(rej.json()["rejectionReason"], "Этим занимается юридический отдел")
+        self.assertEqual(rej.json()["activity"][-1]["type"], "rejected")
+
+        # Accept first task -> todo -> in_progress -> todo -> done
+        acc = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={"requestId": "acc-1", "expectedRevision": 1, "actor": "Анна", "patch": {"assignmentState": "accepted"}},
+        )
+        self.assertEqual(acc.status_code, 200, acc.text)
+        in_prog = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={"requestId": "st-1", "expectedRevision": 2, "actor": "Анна", "patch": {"status": "in_progress"}},
+        )
+        self.assertEqual(in_prog.status_code, 200, in_prog.text)
+        back_todo = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={"requestId": "st-2", "expectedRevision": 3, "actor": "Анна", "patch": {"status": "todo"}},
+        )
+        self.assertEqual(back_todo.status_code, 200, back_todo.text)
+        self.assertEqual(back_todo.json()["status"], "todo")
+
+        # Edit title, clear dueDate, update notes, and archive
+        edited = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={
+                "requestId": "edit-1",
+                "expectedRevision": 4,
+                "actor": "Анна",
+                "patch": {"title": "Сверить тарифы (обновлено)", "dueDate": None, "notes": "Готово к подписи"},
+            },
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["title"], "Сверить тарифы (обновлено)")
+        self.assertIsNone(edited.json()["dueDate"])
+        self.assertEqual(edited.json()["notes"], "Готово к подписи")
+
+        archived = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={"requestId": "arch-1", "expectedRevision": 5, "actor": "Анна", "patch": {"archived": True}},
+        )
+        self.assertEqual(archived.status_code, 200, archived.text)
+        self.assertTrue(archived.json()["archived"])
+        types = [entry["type"] for entry in archived.json()["activity"]]
+        self.assertEqual(types, ["created", "accepted", "status", "status", "edited", "archived"])

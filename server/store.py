@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -517,6 +518,14 @@ class Store:
                 "assignmentState": "pending",
                 "status": "todo",
                 "revision": 1,
+                "activity": [
+                    {
+                        "at": _now_iso(),
+                        "actor": "Редактор протокола",
+                        "type": "published",
+                        "detail": a["title"],
+                    }
+                ],
                 **({"source": {"meetingId": run["meetingId"], "segmentId": a["segmentId"]}} if a.get("segmentId") else {}),
             }
             assignee_user = _assignee_user(a, members)
@@ -672,6 +681,86 @@ class Store:
                 raise FlowError(404, "Поручение не найдено.")
             return _normalize_task(json.loads(row[0]))
 
+    def create_task(self, owner, body, member=None, members=None):
+        with self.transaction(owner) as db:
+            fingerprint, previous = self.receipt(db, owner, body, "task:create")
+            if previous is not None:
+                return previous
+            assignee = body.get("assignee")
+            assignee_user_id = body.get("assigneeUserId")
+            if member is not None:
+                if assignee_user_id:
+                    target = next((m for m in (members or []) if m["id"] == assignee_user_id), None)
+                    if target is None:
+                        raise FlowError(422, "Выберите исполнителя из участников команды.")
+                    assignee = target["name"]
+                elif assignee:
+                    same = [m for m in (members or []) if same_person(m["name"], assignee)]
+                    if len(same) == 1:
+                        assignee_user_id = same[0]["id"]
+                        assignee = same[0]["name"]
+            creator_name = (
+                member.name
+                if member is not None and getattr(member, "name", None)
+                else (body.get("actor") or "Команда")
+            )
+            if assignee_user_id and (member is None or assignee_user_id != member.user_id):
+                assignment_state = "pending"
+            elif assignee and member is None and not same_person(assignee, creator_name):
+                assignment_state = "pending"
+            else:
+                assignment_state = "accepted"
+            meeting_id = (body.get("meetingId") or "").strip() or "manual"
+            meeting_title = (body.get("meetingTitle") or "").strip()
+            if not meeting_title:
+                meeting_title = "Ручное поручение" if meeting_id == "manual" else f"Встреча {meeting_id[:8]}"
+            segment_id = (body.get("segmentId") or "").strip()
+            quote = (body.get("quote") or "").strip()
+            task = {
+                "id": uid(),
+                "meetingId": meeting_id,
+                "meetingTitle": meeting_title,
+                "title": body["title"],
+                "assignee": assignee,
+                "dueDate": body.get("dueDate"),
+                "quote": quote,
+                "segmentId": segment_id,
+                "proposedBy": creator_name,
+                "assignmentState": assignment_state,
+                "status": "todo",
+                "revision": 1,
+                "archived": False,
+                "origins": {"title": "manual", "assignee": "manual", "dueDate": "manual"},
+                "activity": [
+                    {
+                        "at": _now_iso(),
+                        "actor": creator_name,
+                        "type": "created",
+                        "detail": body["title"],
+                    }
+                ],
+            }
+            if assignee_user_id:
+                task["assigneeUserId"] = assignee_user_id
+            if body.get("notes"):
+                task["notes"] = body["notes"]
+            if body.get("externalRef"):
+                task["externalRef"] = body["externalRef"]
+            if meeting_id != "manual" and segment_id:
+                task["source"] = {"meetingId": meeting_id, "segmentId": segment_id}
+            normalized = _normalize_task(task)
+            self.execute(
+                db,
+                "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
+                (normalized["id"], owner, None, None, encode(normalized)),
+            )
+            self.execute(
+                db,
+                "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
+                (owner, self.request_key(body["requestId"]), fingerprint, encode(normalized)),
+            )
+            return normalized
+
     def update_task(self, owner, task_id, body, member=None, members=None):
         with self.transaction(owner) as db:
             operation = "task:" + task_id
@@ -693,14 +782,21 @@ class Store:
             next_state = patch.get("assignmentState")
             next_status = patch.get("status")
             next_user = patch.get("assigneeUserId")
+            has_content_edit = any(
+                k in patch for k in ("title", "dueDate", "notes", "archived", "externalRef")
+            )
             if member is None:
                 actor = body.get("actor")
                 if not same_person(task.get("assignee"), actor) or next_user is not None:
                     raise FlowError(
                         403, "Только назначенный исполнитель может изменить поручение."
                     )
+                actor_name = actor or "Участник"
             else:
                 _authorize_task(task, patch, member)
+                actor_name = getattr(member, "name", None) or "Участник"
+
+            changed = False
             if next_user is not None:
                 target = next((m for m in members or [] if m["id"] == next_user), None)
                 if target is None:
@@ -708,26 +804,75 @@ class Store:
                 task["assignee"] = target["name"]
                 task["assigneeUserId"] = target["id"]
                 task["assignmentState"] = "pending"
+                task.pop("rejectionReason", None)
+                _append_activity(task, actor_name, "reassigned", target["name"])
+                changed = True
             elif next_state is not None:
                 if task.get("assignmentState") != "pending":
                     raise FlowError(409, "Поручение больше не ожидает ответа.")
                 task["assignmentState"] = next_state
+                if next_state == "rejected":
+                    reason = (patch.get("rejectionReason") or "").strip()
+                    if reason:
+                        task["rejectionReason"] = reason
+                    else:
+                        task.pop("rejectionReason", None)
+                    _append_activity(task, actor_name, "rejected", reason or None)
+                else:
+                    task.pop("rejectionReason", None)
+                    _append_activity(task, actor_name, "accepted")
+                changed = True
             elif next_status is not None:
                 allowed_next = {
-                    "todo": "in_progress",
-                    "in_progress": "done",
-                    "done": "in_progress",
+                    "todo": {"in_progress", "done"},
+                    "in_progress": {"todo", "done"},
+                    "done": {"in_progress"},
                 }
                 if (
                     task.get("assignmentState") in ("pending", "rejected")
-                    or allowed_next.get(task.get("status")) != next_status
+                    or next_status not in allowed_next.get(task.get("status"), set())
                 ):
                     raise FlowError(
                         409, "Этот переход недоступен для текущего статуса поручения."
                     )
                 task["status"] = next_status
-            else:
-                raise FlowError(422, "Укажите изменение состояния или статуса.")
+                _append_activity(task, actor_name, "status", next_status)
+                changed = True
+
+            if has_content_edit:
+                details = []
+                if "title" in patch and patch["title"] is not None:
+                    task["title"] = patch["title"]
+                    details.append("формулировка")
+                if "dueDate" in patch:
+                    task["dueDate"] = patch["dueDate"]
+                    details.append(f"срок {patch['dueDate'] or 'снят'}")
+                if "notes" in patch:
+                    val = (patch["notes"] or "").strip()
+                    if val:
+                        task["notes"] = val
+                    else:
+                        task.pop("notes", None)
+                    details.append("заметка")
+                if "externalRef" in patch:
+                    if patch["externalRef"]:
+                        task["externalRef"] = patch["externalRef"]
+                    else:
+                        task.pop("externalRef", None)
+                    details.append("внешняя ссылка")
+                if "archived" in patch and patch["archived"] is not None:
+                    task["archived"] = bool(patch["archived"])
+                    _append_activity(
+                        task,
+                        actor_name,
+                        "archived" if task["archived"] else "restored",
+                    )
+                elif details:
+                    _append_activity(task, actor_name, "edited", ", ".join(details))
+                changed = True
+
+            if not changed:
+                raise FlowError(422, "Укажите изменение состояния, статуса или полей поручения.")
             task["revision"] += 1
             self.execute(
                 db,
@@ -755,7 +900,7 @@ class Store:
         rows = self.execute(db, "SELECT data FROM tasks WHERE owner=?", (owner,)).fetchall()
         for (raw,) in rows:
             task = _normalize_task(json.loads(raw))
-            if task.get("status") == "done":
+            if task.get("status") == "done" or task.get("archived"):
                 continue
             assignee_uid = task.get("assigneeUserId")
             if assignee_uid and assignee_uid in counts:
@@ -1411,6 +1556,19 @@ def _assignee_user(action, members):
     return same[0] if len(same) == 1 else None
 
 
+def _now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _append_activity(task, actor, kind, detail=None):
+    entries = list(task.get("activity") or [])
+    entry = {"at": _now_iso(), "actor": actor, "type": kind}
+    if detail:
+        entry["detail"] = detail
+    entries.append(entry)
+    task["activity"] = entries[-50:]
+
+
 def _authorize_task(task, patch, member):
     is_self = bool(member.user_id) and task.get("assigneeUserId") == member.user_id
     manager = member.role in ("owner", "lead")
@@ -1423,6 +1581,8 @@ def _authorize_task(task, patch, member):
         raise FlowError(403, "Переназначать поручения может владелец или ведущий.", code="forbidden")
     if patch.get("status") is not None and not (is_self or manager):
         raise FlowError(403, "Менять статус можно только у своего поручения.", code="forbidden")
+    if any(k in patch for k in ("title", "dueDate", "notes", "archived", "externalRef")) and not (is_self or manager):
+        raise FlowError(403, "Редактировать поручение может исполнитель, ведущий или владелец.", code="forbidden")
 
 
 def _normalize_task(task):

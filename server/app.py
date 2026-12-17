@@ -129,11 +129,48 @@ class RunNoteUpdate(Revision):
     segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
 
 
+class ExternalRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] | None = None
+    key: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+
+
+class TaskCreate(Command):
+    actor: Name | None = None
+    title: Text
+    assignee: Name | None = None
+    assigneeUserId: Name | None = None
+    dueDate: str | None = None
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] | None = None
+    meetingId: Name | None = None
+    meetingTitle: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    segmentId: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)] | None = None
+    quote: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] | None = None
+    externalRef: ExternalRef | None = None
+
+    @field_validator("dueDate")
+    @classmethod
+    def validate_due_date(cls, value):
+        return iso_date(value) if value is not None else None
+
+
 class TaskPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignmentState: Literal["accepted", "rejected"] | None = None
+    rejectionReason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
     status: Literal["todo", "in_progress", "done"] | None = None
     assigneeUserId: Name | None = None
+    title: Text | None = None
+    dueDate: str | None = None
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] | None = None
+    archived: bool | None = None
+    externalRef: ExternalRef | None = None
+
+    @field_validator("dueDate")
+    @classmethod
+    def validate_due_date(cls, value):
+        return iso_date(value) if value is not None else None
 
 
 class TaskUpdate(Revision):
@@ -1127,15 +1164,31 @@ def create_app(path=None):
     def tasks(member: Member = readers):
         return {"tasks": store.list_items(member.owner, "tasks")}
 
+    @app.post("/api/tasks")
+    def create_task(command: TaskCreate, member: Member = contributors):
+        body = command.model_dump(exclude_none=True)
+        if member.legacy:
+            body.pop("assigneeUserId", None)
+            return store.create_task(member.owner, body)
+        return store.create_task(
+            member.owner, body, member=member, members=eligible_assignees(member)
+        )
+
     @app.get("/api/tasks/{task_id}")
     def get_task(task_id: str, member: Member = readers):
         return store.get_task(member.owner, task_id)
 
     @app.post("/api/tasks/{task_id}")
     def update_task(task_id: str, command: TaskUpdate, member: Member = contributors):
-        body = command.model_dump()
-        if body["patch"].get("assigneeUserId") is None:
-            body["patch"].pop("assigneeUserId", None)
+        patch_data = command.patch.model_dump(exclude_unset=True)
+        if patch_data.get("assigneeUserId") is None:
+            patch_data.pop("assigneeUserId", None)
+        body = {
+            "requestId": command.requestId,
+            "expectedRevision": command.expectedRevision,
+            "actor": command.actor,
+            "patch": patch_data,
+        }
         if member.legacy:
             return store.update_task(member.owner, task_id, body)
         return store.update_task(
