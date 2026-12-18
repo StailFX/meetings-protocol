@@ -306,6 +306,17 @@ class Imports(unittest.TestCase):
         self.assertTrue(deleted.json()["deleted"])
         self.assertEqual(self.client.get(f"/api/meetings/{draft['id']}").status_code, 404)
 
+    def test_question_preserves_source_meeting(self):
+        mid = self.save(import_body())["id"]
+        question = self.client.post("/api/questions", json={
+            "requestId": "source-q", "meetingId": mid, "text": "Кто сверит макет?",
+            "segmentId": "s1", "quote": "Анна: сверю макет.",
+        })
+        self.assertEqual(question.status_code, 200, question.text)
+        blocked = self.client.delete(f"/api/meetings/{mid}")
+        self.assertEqual((blocked.status_code, blocked.json().get("code")), (409, "meeting_has_questions"))
+        self.assertEqual(self.client.get(f"/api/meetings/{mid}").status_code, 200)
+
     def test_seed_demo_populates_imported_meetings_idempotently(self):
         self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)
         self.assertEqual(self.client.post("/api/demo/seed", json={}).status_code, 200)

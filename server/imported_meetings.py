@@ -409,6 +409,13 @@ def delete_meeting(store, owner, meeting_id):
                     "У встречи есть опубликованные поручения — её можно перенести в архив, но нельзя удалить.",
                     code="meeting_has_tasks",
                 )
+        questions = store.execute(db, "SELECT data FROM questions WHERE owner=?", (owner,))
+        if any(json.loads(row[0]).get("meetingId") == meeting_id for row in questions):
+            raise FlowError(
+                409,
+                "У встречи есть связанные вопросы. Вместо удаления перенесите её в архив.",
+                code="meeting_has_questions",
+            )
         store.execute(
             db,
             "DELETE FROM imported_revisions WHERE owner=? AND meeting_id=?",
