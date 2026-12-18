@@ -538,6 +538,11 @@ export const RegistryToolbar = styled.div`
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+
+  > :last-child {
+    flex: 0 1 280px;
+    min-width: min(100%, 240px);
+  }
 `
 
 export const FilterPills = styled.div`
