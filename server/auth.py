@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -531,11 +532,34 @@ def me_payload(member, teams=None, billing=None):
     return payload
 
 
-def check_password(password):
+def password_missing_rules(password: str) -> list[str]:
+    missing: list[str] = []
     if len(password) < MIN_PASSWORD:
+        missing.append(f"не короче {MIN_PASSWORD} символов")
+    if not any(ch.isupper() for ch in password):
+        missing.append("заглавную букву")
+    if not any(ch.islower() for ch in password):
+        missing.append("строчную букву")
+    if not any(ch.isdecimal() for ch in password):
+        missing.append("цифру")
+    if not any(unicodedata.category(ch)[0] in ("P", "S") for ch in password):
+        missing.append("спецсимвол")
+    return missing
+
+
+def check_password(password: str):
+    missing = password_missing_rules(password)
+    if missing:
+        length = len(password) < MIN_PASSWORD
+        detail = f"Пароль должен быть не короче {MIN_PASSWORD} символов." if length else ""
+        required = missing[1:] if length else missing
+        if required:
+            detail += (" " if length else "") + "Добавьте " + ", ".join(required) + "."
         raise FlowError(
-            422, "Пароль должен быть не короче 10 символов.", code="weak_password",
-            fields={"password": "Не короче 10 символов."},
+            422,
+            detail,
+            code="weak_password",
+            fields={"password": detail},
         )
 
 

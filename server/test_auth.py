@@ -17,7 +17,7 @@ from server.app import create_app
 from server.store import Store
 
 TEAM_ENV = {"REPLICA_AUTH": "1", "REPLICA_LEGACY_SESSION": "", "REPLICA_CORS_ORIGINS": "", "REPLICA_CLAIM_TEAM": ""}
-PASSWORD = "correct horse battery"
+PASSWORD = "Correct-Horse1!"
 TEST_DSN = os.environ.get("REPLICA_TEST_POSTGRES_DSN")
 
 
@@ -721,7 +721,7 @@ class AuthCase(unittest.TestCase):
             "/api/auth/login", json={"email": "member@example.com", "password": PASSWORD}
         ).json()["sessionToken"]
         self.assertEqual(
-            member.post("/api/auth/password", json={"currentPassword": "wrong", "newPassword": "new strong pass"}).status_code,
+            member.post("/api/auth/password", json={"currentPassword": "wrong", "newPassword": "New-Strong1!"}).status_code,
             401,
         )
         self.assertEqual(
@@ -730,7 +730,7 @@ class AuthCase(unittest.TestCase):
         )
         changed = member.post(
             "/api/auth/password",
-            json={"currentPassword": PASSWORD, "newPassword": "brand new strong password"},
+            json={"currentPassword": PASSWORD, "newPassword": "Brand-New123!"},
         )
         self.assertEqual(changed.status_code, 200, changed.text)
         self.assertEqual(
@@ -745,7 +745,7 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(
             self.client(app).post(
                 "/api/auth/login",
-                json={"email": "member@example.com", "password": "brand new strong password"},
+                json={"email": "member@example.com", "password": "Brand-New123!"},
             ).status_code,
             200,
         )
@@ -778,7 +778,7 @@ class AuthCase(unittest.TestCase):
         # Email mismatch and weak password are rejected.
         wrong_email = self.client(app).post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "other@example.com", "password": "brand new strong password"},
+            json={"email": "other@example.com", "password": "Brand-New123!"},
         )
         self.assertEqual((wrong_email.status_code, wrong_email.json()["code"]), (403, "reset_email_mismatch"))
         weak = self.client(app).post(
@@ -791,7 +791,7 @@ class AuthCase(unittest.TestCase):
         fresh = self.client(app)
         done = fresh.post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "member@example.com", "password": "reset strong password"},
+            json={"email": "member@example.com", "password": "Reset-Strong1!"},
         )
         self.assertEqual(done.status_code, 200, done.text)
         self.assertEqual(done.json()["user"]["id"], ids["member"])
@@ -800,7 +800,7 @@ class AuthCase(unittest.TestCase):
         # Single-use link rejects reuse.
         reuse = self.client(app).post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "member@example.com", "password": "another strong password"},
+            json={"email": "member@example.com", "password": "Another-Strong1!"},
         )
         self.assertEqual((reuse.status_code, reuse.json()["code"]), (409, "reset_used"))
 
@@ -809,7 +809,7 @@ class AuthCase(unittest.TestCase):
         self.sql(app, "UPDATE password_resets SET expires_at=?", (time.time() - 1,))
         expired = self.client(app).post(
             f"/api/auth/reset-password/{second['token']}",
-            json={"email": "member@example.com", "password": "another strong password"},
+            json={"email": "member@example.com", "password": "Another-Strong1!"},
         )
         self.assertEqual((expired.status_code, expired.json()["code"]), (410, "reset_expired"))
 
@@ -957,6 +957,64 @@ class AuthCase(unittest.TestCase):
         upgraded = owner.patch("/api/team/plan", json={"plan": "team"}).json()
         self.assertEqual(upgraded["team"]["monthlyRunsUsed"], 3)
         self.assertEqual(upgraded["team"]["monthlyRunsLimit"], 30)
+
+    def test_password_strength_rules_and_legacy_login_compatibility(self):
+        app = self.make_app()
+        client = self.client(app)
+        weak_cases = [
+            ("Short1!a", "не короче 10"),
+            ("alllower123!", "заглавную букву"),
+            ("ALLUPPER123!", "строчную букву"),
+            ("NoDigitsHere!", "цифру"),
+            ("NoSpecial123", "спецсимвол"),
+            ("SpaceOnly 123", "спецсимвол"),
+        ]
+        for pwd, expected_part in weak_cases:
+            with self.subTest(password=pwd):
+                resp = client.post(
+                    "/api/auth/register",
+                    json={"email": "check@example.com", "password": pwd, "name": "Тест", "teamName": "Команда"},
+                )
+                self.assertEqual(resp.status_code, 422, resp.text)
+                self.assertEqual(resp.json()["code"], "weak_password")
+                self.assertIn(expected_part, resp.json()["fields"]["password"])
+
+        # Cyrillic strong password is accepted.
+        cyr = client.post(
+            "/api/auth/register",
+            json={"email": "cyr@example.com", "password": "Пароль2026!", "name": "Иван", "teamName": "Лес"},
+        )
+        self.assertEqual(cyr.status_code, 200, cyr.text)
+
+        # Existing account with a legacy password hash can still log in and upgrade its password.
+        legacy_hash = auth.hash_password("oldweakpass")
+        self.sql(
+            app,
+            "UPDATE users SET password_hash=? WHERE email=?",
+            (legacy_hash, "cyr@example.com"),
+        )
+        legacy_login = self.client(app).post(
+            "/api/auth/login",
+            json={"email": "cyr@example.com", "password": "oldweakpass"},
+        )
+        self.assertEqual(legacy_login.status_code, 200, legacy_login.text)
+        upgraded = legacy_login.json()["sessionToken"]
+        self.assertEqual(
+            self.client(app).post(
+                "/api/auth/password",
+                headers={"X-Replica-Session": upgraded},
+                json={"currentPassword": "oldweakpass", "newPassword": "NoSymbol1234"},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client(app).post(
+                "/api/auth/password",
+                headers={"X-Replica-Session": upgraded},
+                json={"currentPassword": "oldweakpass", "newPassword": "Upgraded_2026!"},
+            ).status_code,
+            200,
+        )
 
 
 @unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")

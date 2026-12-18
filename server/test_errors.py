@@ -115,13 +115,13 @@ class ErrorContractTest(unittest.TestCase):
         client = TestClient(app, base_url="https://localhost", headers={"Origin": ORIGIN})
         self.assert_error(client.get("/api/auth/me"), 401, "unauthenticated")
         owner = client.post("/api/auth/register", json={
-            "email": "o@example.com", "password": "long enough pass", "name": "О", "teamName": "Т"})
+            "email": "o@example.com", "password": "Long-Enough1!", "name": "О", "teamName": "Т"})
         invite = client.post(
             "/api/team/invites", json={"role": "viewer"},
             headers={"X-Replica-Session": owner.json()["sessionToken"]},
         ).json()
         viewer = client.post(f"/api/invites/{invite['token']}/accept", json={
-            "email": "v@example.com", "password": "long enough pass", "name": "В"}).json()
+            "email": "v@example.com", "password": "Long-Enough1!", "name": "В"}).json()
         self.assert_error(
             client.post("/api/runs", json=RUN, headers={"X-Replica-Session": viewer["sessionToken"]}),
             403, "forbidden",

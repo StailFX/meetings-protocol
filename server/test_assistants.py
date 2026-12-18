@@ -14,7 +14,7 @@ from server import provider
 from server.app import create_app
 
 
-PASSWORD = "correct horse battery"
+PASSWORD = "Correct-Horse1!"
 ORIGIN = "https://ift-1.brojs.ru"
 
 SAMPLE_TITLES = {

@@ -1445,7 +1445,7 @@ class RunsStreamTests(unittest.TestCase):
                 "/api/auth/register",
                 json={
                     "email": "owner@example.com",
-                    "password": "long enough pass",
+                    "password": "Long-Enough1!",
                     "name": "Ольга",
                     "teamName": "Команда",
                 },
@@ -1459,7 +1459,7 @@ class RunsStreamTests(unittest.TestCase):
                 f"/api/invites/{invite['token']}/accept",
                 json={
                     "email": "viewer@example.com",
-                    "password": "long enough pass",
+                    "password": "Long-Enough1!",
                     "name": "Виктор",
                 },
             ).json()
