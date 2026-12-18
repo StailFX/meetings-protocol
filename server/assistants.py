@@ -155,6 +155,9 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _strip_json_fences(raw: str) -> str:
+    extracted = provider._extract_json_object(raw)
+    if extracted is not None:
+        return json.dumps(extracted, ensure_ascii=False)
     content = raw.strip()
     fenced = re.fullmatch(
         r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE

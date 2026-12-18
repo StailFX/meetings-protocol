@@ -863,6 +863,115 @@ class ProviderTests(unittest.TestCase):
             )
         self.assertNotIn("tokens", res["agentMeta"])
 
+    def test_ambiguous_alternative_quote_needs_repair(self):
+        chunk = [
+            {"id": "s1", "text": "Начинаем."},
+            {"id": "s2", "text": "Анна: Я пришлю смету."},
+            {"id": "s3", "text": "Пётр: Я пришлю смету."},
+        ]
+        sources = {s["id"]: s for s in chunk}
+        self.assertIsNone(provider._resolve_anchor("s1", "Я пришлю смету", sources, chunk)[2])
+
+    def test_malformed_empty_analysis_needs_repair(self):
+        for invalid in ({"tasks": [{"title": "Смета"}], "decisions": []}, {"actions": None}):
+            with self.subTest(payload=invalid):
+                result, _ = self.run_graph(completion=[invalid, RESULT])
+                self.assertEqual(result["agentMeta"]["repairs"], 1)
+                self.assertTrue(result["actions"])
+
+    def test_resilient_json_extraction_schema_normalization_and_typography_quotes(self):
+        segments = [
+            {"id": "rev-abc:s1", "text": "Анна: Всё, я пришлю смету — к пятнице."},
+            {"id": "rev-abc:s2", "text": "Олег: Решили перенести релиз. Кто проверит макет?"},
+        ]
+        # GigaChat prose around fenced JSON + trailing comma + extra keys + empty string assignee/deadline
+        # + omitted openQuestions + shortened segmentId ("s1" instead of "rev-abc:s1")
+        # + off-by-one segmentId ("rev-abc:s1" for quote living in "rev-abc:s2")
+        # + guillemets/ё->е/dash normalization in quote.
+        messy_response = (
+            "Вот черновик протокола по встрече:\n"
+            "```json\n"
+            "{\n"
+            '  "summary": "Лишнее поле от модели",\n'
+            '  "actions": [\n'
+            "    {\n"
+            '      "title": "Прислать смету",\n'
+            '      "assignee": "Анна",\n'
+            '      "deadlineText": "к пятнице",\n'
+            '      "segmentId": "s1",\n'
+            '      "quote": "«Все, я пришлю смету - к пятнице.»",\n'
+            '      "confidence": 0.95,\n'
+            "    },\n"
+            "    {\n"
+            '      "title": "Проверить макет",\n'
+            '      "assignee": "",\n'
+            '      "deadlineText": "не указан",\n'
+            '      "segmentId": "rev-abc:s1",\n'
+            '      "quote": "Кто проверит макет?",\n'
+            "    },\n"
+            "  ],\n"
+            '  "decisions": [\n'
+            "    {\n"
+            '      "decision": "Перенести релиз",\n'
+            '      "segmentId": "s2",\n'
+            '      "quote": "Решили перенести релиз",\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```\n"
+            "Надеюсь, это поможет!"
+        )
+        res, calls = self.run_graph(completion=messy_response, segments=segments)
+        comp_calls = [c for c in calls if "chat/completions" in str(c.url)]
+        self.assertEqual(len(comp_calls), 1)
+        self.assertEqual(res["agentMeta"]["repairs"], 0)
+        self.assertEqual(len(res["actions"]), 2)
+        first, second = res["actions"]
+        self.assertEqual(first["segmentId"], "rev-abc:s1")
+        # Recovers exact verbatim text from segment (with ё and em-dash)
+        self.assertEqual(first["quote"], "Всё, я пришлю смету — к пятнице")
+        self.assertEqual(first["assignee"], "Анна")
+        self.assertEqual(first["dueDate"], "2026-12-11")
+        # Re-anchored from rev-abc:s1 to rev-abc:s2 where the quote lives
+        self.assertEqual(second["segmentId"], "rev-abc:s2")
+        self.assertIsNone(second["assignee"])
+        self.assertIsNone(second["dueDate"])
+        self.assertEqual(len(res["decisions"]), 1)
+        self.assertEqual(res["decisions"][0]["segmentId"], "rev-abc:s2")
+        self.assertEqual(res["decisions"][0]["text"], "Перенести релиз")
+        self.assertEqual(res["openQuestions"], [])
+
+    def test_partial_unanchored_item_dropped_after_repair_keeps_valid_items(self):
+        # Attempt 1 & 2 both contain 1 valid verbatim action + 1 hallucinated decision.
+        # After repair still leaves 1 bad item, valid items are preserved and hallucinated one is dropped.
+        mixed = {
+            "actions": [ACTION],
+            "decisions": [
+                {
+                    "text": "Выдуманное решение",
+                    "segmentId": "s1",
+                    "quote": "этого вообще не было на встрече",
+                }
+            ],
+            "openQuestions": [],
+        }
+        res, calls = self.run_graph(completion=[mixed, mixed])
+        comp_calls = [c for c in calls if "chat/completions" in str(c.url)]
+        self.assertEqual(len(comp_calls), 2)
+        self.assertEqual(res["agentMeta"]["repairs"], 1)
+        self.assertEqual(len(res["actions"]), 1)
+        self.assertEqual(res["actions"][0]["title"], "Прислать смету")
+        self.assertEqual(res["decisions"], [])
+
+        # When ZERO items are anchored after repair, ProviderError is still raised.
+        all_bad = {
+            "actions": [dict(ACTION, quote="выдуманная цитата")],
+            "decisions": [],
+            "openQuestions": [],
+        }
+        with self.assertRaises(provider.ProviderError):
+            self.run_graph(completion=[all_bad, all_bad])
+
 
 def _parse_sse_frames(body_text):
     frames = []

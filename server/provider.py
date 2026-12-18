@@ -3,6 +3,7 @@
 import contextlib
 import contextvars
 import json
+import logging
 import os
 import random
 import re
@@ -19,6 +20,8 @@ from zoneinfo import ZoneInfo
 import httpx
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+log = logging.getLogger("replica.provider")
 
 CHUNK_SIZE = 60
 CHUNK_OVERLAP = 3
@@ -351,8 +354,11 @@ def call_gigachat(
 
     try:
         choice = response["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ProviderError("GigaChat вернул незавершённый результат.")
+        reason = choice["finish_reason"]
+        if reason != "stop":
+            raise ProviderError(
+                f"GigaChat вернул незавершённый результат ({reason})."
+            )
         content = choice["message"]["content"]
     except (IndexError, KeyError, TypeError):
         raise ProviderError("GigaChat вернул неизвестный формат сообщения.") from None
@@ -646,14 +652,275 @@ def _whole_phrase(phrase, text, flags=0):
     return _whole_phrase_match(phrase, text, flags) is not None
 
 
+_OUTER_QUOTE_CHARS = " \t\r\n«»\"'„“”‘’`"
+_EDGE_PUNCT_RE = re.compile(r"^(?:…|\.{2,3}|[—–\-:\s])+|[.,;:!?…]+$")
+_EMPTY_OPTIONAL_VALUES = {
+    "null",
+    "none",
+    "n/a",
+    "нет",
+    "не указан",
+    "не указана",
+    "не указано",
+    "не определён",
+    "не определен",
+    "не определена",
+    "не определено",
+    "неизвестно",
+    "неизвестен",
+    "-",
+    "—",
+    "–",
+}
+
+
+def _token_to_regex(token: str) -> str:
+    parts = []
+    for ch in token:
+        if ch in ("е", "ё", "Е", "Ё"):
+            parts.append("[еёЕЁ]")
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
+def _find_normalized_quote(phrase: str, text: str) -> str | None:
+    tokens = re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", phrase)
+    if not tokens:
+        return None
+    if len(tokens) == 1 and len(tokens[0]) < 3:
+        return None
+    pattern = (
+        r"(?<!\w)"
+        + r"[^\w]{1,8}".join(_token_to_regex(token) for token in tokens)
+        + r"(?!\w)"
+    )
+    match = re.search(pattern, text, re.IGNORECASE)
+    return match.group(0) if match else None
+
+
 def _find_exact_quote(phrase, text):
+    if not isinstance(phrase, str) or not isinstance(text, str):
+        return None
     match = _whole_phrase_match(phrase, text, 0)
     if match:
         return match.group(0)
     match = _whole_phrase_match(phrase, text, re.IGNORECASE)
     if match:
         return match.group(0)
+
+    stripped = phrase.strip(_OUTER_QUOTE_CHARS)
+    trimmed = _EDGE_PUNCT_RE.sub("", stripped).strip(_OUTER_QUOTE_CHARS)
+    candidates = []
+    for cand in (stripped, trimmed):
+        if cand and cand != phrase and cand not in candidates:
+            candidates.append(cand)
+    for base in (phrase, stripped, trimmed):
+        label_match = re.match(r"^[^:\n]{1,60}:\s+(.+)$", base)
+        if label_match:
+            rest = label_match.group(1).strip(_OUTER_QUOTE_CHARS)
+            if (
+                len(re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", rest)) >= 2
+                and rest not in candidates
+            ):
+                candidates.append(rest)
+
+    for cand in candidates:
+        match = _whole_phrase_match(cand, text, 0)
+        if match:
+            return match.group(0)
+        match = _whole_phrase_match(cand, text, re.IGNORECASE)
+        if match:
+            return match.group(0)
+
+    for cand in (phrase, *candidates):
+        matched = _find_normalized_quote(cand, text)
+        if matched:
+            return matched
     return None
+
+
+def _parse_json_dict(candidate: str) -> dict | None:
+    text = candidate.strip()
+    if not text:
+        return None
+    for attempt in (text, re.sub(r",(\s*[}\]])", r"\1", text)):
+        try:
+            parsed = json.loads(attempt)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _extract_json_object(raw: str) -> dict | None:
+    if not isinstance(raw, str):
+        return None
+    content = raw.strip()
+    if not content:
+        return None
+    for match in re.finditer(
+        r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE
+    ):
+        parsed = _parse_json_dict(match.group(1))
+        if parsed is not None:
+            return parsed
+    parsed = _parse_json_dict(content)
+    if parsed is not None:
+        return parsed
+    decoder = json.JSONDecoder()
+    start = content.find("{")
+    while start != -1:
+        try:
+            obj, _ = decoder.raw_decode(content, start)
+        except ValueError:
+            end = content.rfind("}")
+            if end > start:
+                cleaned = _parse_json_dict(content[start : end + 1])
+                if cleaned is not None:
+                    return cleaned
+            start = content.find("{", start + 1)
+            continue
+        if isinstance(obj, dict):
+            return obj
+        start = content.find("{", start + 1)
+    return None
+
+
+def _normalize_optional_text(value):
+    if value is None:
+        return None
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        value = value[0]
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped or stripped.casefold() in _EMPTY_OPTIONAL_VALUES:
+        return None
+    return stripped
+
+
+def _normalize_segment_id(value, sources):
+    if isinstance(value, int) and not isinstance(value, bool):
+        as_s = f"s{value}"
+        if as_s in sources or any(sid.endswith(":" + as_s) for sid in sources):
+            return as_s
+        return str(value)
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _normalize_analysis_payload(data: dict, sources: dict) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    keys = ("actions", "decisions", "openQuestions", "open_questions")
+    if not any(isinstance(data.get(key), list) for key in keys):
+        return None
+    if any(isinstance(value, list) and value for key, value in data.items() if key not in keys):
+        return None
+    raw_actions = [] if data.get("actions") is None else data.get("actions")
+    raw_decisions = [] if data.get("decisions") is None else data.get("decisions")
+    raw_questions = (
+        data["openQuestions"]
+        if "openQuestions" in data
+        else data.get("open_questions")
+    )
+    if raw_questions is None:
+        raw_questions = []
+    if not (
+        isinstance(raw_actions, list)
+        and isinstance(raw_decisions, list)
+        and isinstance(raw_questions, list)
+    ):
+        return None
+
+    actions = []
+    for item in raw_actions:
+        if not isinstance(item, dict):
+            actions.append(item)
+            continue
+        seg_id = (
+            item.get("segmentId") if "segmentId" in item else item.get("segment_id")
+        )
+        deadline = (
+            item.get("deadlineText")
+            if "deadlineText" in item
+            else item.get("deadline_text")
+        )
+        title = item.get("title") if "title" in item else item.get("text")
+        actions.append(
+            {
+                "title": title,
+                "assignee": _normalize_optional_text(item.get("assignee")),
+                "deadlineText": _normalize_optional_text(deadline),
+                "segmentId": _normalize_segment_id(seg_id, sources),
+                "quote": item.get("quote"),
+            }
+        )
+
+    def _norm_notes(raw_list, fallback_key):
+        out = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                out.append(item)
+                continue
+            seg_id = (
+                item.get("segmentId")
+                if "segmentId" in item
+                else item.get("segment_id")
+            )
+            text_val = (
+                item.get("text")
+                if "text" in item
+                else item.get(fallback_key) or item.get("title")
+            )
+            out.append(
+                {
+                    "text": text_val,
+                    "segmentId": _normalize_segment_id(seg_id, sources),
+                    "quote": item.get("quote"),
+                }
+            )
+        return out
+
+    return {
+        "actions": actions,
+        "decisions": _norm_notes(raw_decisions, "decision"),
+        "openQuestions": _norm_notes(raw_questions, "question"),
+    }
+
+
+def _resolve_anchor(raw_segment_id: str, quote: str, sources: dict[str, dict], chunk: list[dict]):
+    segment = sources.get(raw_segment_id)
+    resolved_id = raw_segment_id if segment else None
+
+    if segment is None and isinstance(raw_segment_id, str) and raw_segment_id:
+        suffix = raw_segment_id.rsplit(":", 1)[-1]
+        matches = [sid for sid in sources if sid.endswith(":" + suffix)]
+        if len(matches) == 1:
+            resolved_id = matches[0]
+            segment = sources[resolved_id]
+
+    if segment is None:
+        return None, None, None
+
+    exact = _find_exact_quote(quote, segment["text"])
+    if exact:
+        return resolved_id, segment, exact
+
+    alternative = None
+    for other in chunk:
+        if other["id"] == resolved_id:
+            continue
+        other_exact = _find_exact_quote(quote, other["text"])
+        if other_exact:
+            if alternative is not None:
+                return resolved_id, segment, None
+            alternative = (other["id"], other, other_exact)
+
+    return alternative or (resolved_id, segment, None)
 
 
 _RU_CONSONANTS = set("бвгджзклмнпрстфхцчшщ")
@@ -825,16 +1092,54 @@ def _build_clarification_hint(item, exact_quote, assignee, due, participants):
 
 
 def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used):
-    content = raw.strip()
-    fenced = re.fullmatch(
-        r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE
-    )
     sources = {s["id"]: s for s in chunk}
     valid_ids = ", ".join(sources.keys())
 
-    try:
-        analysis = Analysis.model_validate_json(fenced[1] if fenced else content)
-    except ValidationError:
+    extracted = _extract_json_object(raw)
+    normalized = (
+        _normalize_analysis_payload(extracted, sources)
+        if extracted is not None
+        else None
+    )
+
+    analysis = None
+    if normalized is not None:
+        try:
+            analysis = Analysis.model_validate(normalized)
+        except ValidationError:
+            if repairs_used >= MAX_REPAIRS:
+                valid_actions = []
+                valid_decisions = []
+                valid_questions = []
+                dropped_schema = 0
+                for item in normalized["actions"][:150]:
+                    try:
+                        valid_actions.append(ProposedAction.model_validate(item))
+                    except ValidationError:
+                        dropped_schema += 1
+                for item in normalized["decisions"][:150]:
+                    try:
+                        valid_decisions.append(Note.model_validate(item))
+                    except ValidationError:
+                        dropped_schema += 1
+                for item in normalized["openQuestions"][:150]:
+                    try:
+                        valid_questions.append(Note.model_validate(item))
+                    except ValidationError:
+                        dropped_schema += 1
+                if valid_actions or valid_decisions or valid_questions:
+                    log.warning(
+                        "gigachat_schema_partial_drop dropped=%d kept=%d",
+                        dropped_schema,
+                        len(valid_actions) + len(valid_decisions) + len(valid_questions),
+                    )
+                    analysis = Analysis(
+                        actions=valid_actions,
+                        decisions=valid_decisions,
+                        openQuestions=valid_questions,
+                    )
+
+    if analysis is None:
         if repairs_used < MAX_REPAIRS:
             return (
                 None,
@@ -844,8 +1149,14 @@ def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used)
                 ),
                 "GigaChat вернул неподходящую структуру протокола.",
             )
+        reason = "json" if extracted is None else "schema"
+        log.warning(
+            "gigachat_validation_failed stage=%s chunk_size=%d",
+            reason,
+            len(chunk),
+        )
         raise ProviderError(
-            "GigaChat вернул неподходящую структуру протокола."
+            f"GigaChat вернул неподходящую структуру протокола ({reason})."
         ) from None
 
     problems = []
@@ -854,38 +1165,40 @@ def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used)
     anchored_questions = []
 
     for idx, item in enumerate(analysis.actions):
-        segment = sources.get(item.segmentId)
-        exact = _find_exact_quote(item.quote, segment["text"]) if segment else None
+        resolved_id, segment, exact = _resolve_anchor(
+            item.segmentId, item.quote, sources, chunk
+        )
         if not segment:
             problems.append(
                 f"actions[{idx}]: неизвестный segmentId «{item.segmentId}» (допустимы: {valid_ids})."
             )
         elif not exact:
             problems.append(
-                f"actions[{idx}]: цитата не найдена дословно в сегменте {item.segmentId}."
+                f"actions[{idx}]: цитата не найдена дословно в сегменте {resolved_id}."
             )
         else:
-            anchored_actions.append((item, exact, segment))
+            anchored_actions.append((item, resolved_id, exact, segment))
 
     for kind, items, target in (
         ("decisions", analysis.decisions, anchored_decisions),
         ("openQuestions", analysis.openQuestions, anchored_questions),
     ):
         for idx, item in enumerate(items):
-            segment = sources.get(item.segmentId)
-            exact = _find_exact_quote(item.quote, segment["text"]) if segment else None
+            resolved_id, segment, exact = _resolve_anchor(
+                item.segmentId, item.quote, sources, chunk
+            )
             if not segment:
                 problems.append(
                     f"{kind}[{idx}]: неизвестный segmentId «{item.segmentId}» (допустимы: {valid_ids})."
                 )
             elif not exact:
                 problems.append(
-                    f"{kind}[{idx}]: цитата не найдена дословно в сегменте {item.segmentId}."
+                    f"{kind}[{idx}]: цитата не найдена дословно в сегменте {resolved_id}."
                 )
             else:
                 target.append(
                     {
-                        "segmentId": item.segmentId,
+                        "segmentId": resolved_id,
                         "text": item.text,
                         "quote": exact,
                     }
@@ -896,16 +1209,32 @@ def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used)
             return (
                 None,
                 (
-                    "Исправь ошибки привязки цитат и верни только исправленный JSON:\n- "
+                    "Исправь ошибки привязки цитат (скопируй quote дословно из text нужного сегмента и укажи точный segmentId из входных segments) и верни только исправленный JSON:\n- "
                     + "\n- ".join(problems[:5])
                 ),
                 "Цитата предложения отсутствует в указанном сегменте.",
             )
-        raise ProviderError("Цитата предложения отсутствует в указанном сегменте.")
+        kept_count = (
+            len(anchored_actions) + len(anchored_decisions) + len(anchored_questions)
+        )
+        if kept_count == 0:
+            log.warning(
+                "gigachat_validation_failed stage=anchor problems=%d chunk_size=%d",
+                len(problems),
+                len(chunk),
+            )
+            raise ProviderError("Цитата предложения отсутствует в указанном сегменте.")
+        log.warning(
+            "gigachat_partial_drop dropped=%d kept_actions=%d kept_decisions=%d kept_questions=%d",
+            len(problems),
+            len(anchored_actions),
+            len(anchored_decisions),
+            len(anchored_questions),
+        )
 
     meeting_day = date.fromisoformat(meeting_date)
     new_actions = []
-    for item, exact_quote, source in anchored_actions:
+    for item, resolved_id, exact_quote, source in anchored_actions:
         assignee = _supported_assignee(item, exact_quote, source, participants)
         phrase = item.deadlineText
         due = (
@@ -917,7 +1246,7 @@ def _validate_chunk_output(raw, chunk, meeting_date, participants, repairs_used)
             "title": item.title,
             "assignee": assignee,
             "dueDate": due,
-            "segmentId": item.segmentId,
+            "segmentId": resolved_id,
             "quote": exact_quote,
         }
         hint = _build_clarification_hint(item, exact_quote, assignee, due, participants)
