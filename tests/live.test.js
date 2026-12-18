@@ -1250,3 +1250,38 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
   fireEvent.click(screen.getByRole('button', { name: 'Открыть на доске ↗' }))
   expect(navigate).toHaveBeenCalledWith('/board/tasks/task-a1')
 })
+
+test('402 plan_limit_exceeded shows Настроить тариф button navigating to /team', async () => {
+  const navigate = jest.fn()
+  fetch.mockImplementation(async (path) => {
+    if (path === '/api/runs') return { ok: true, status: 200, json: async () => ({ meetings: [] }) }
+    if (path === '/api/runs/stream') {
+      const payload = {
+        detail: 'Лимит авторазборов тарифа Free (3 в месяц) исчерпан.',
+        code: 'plan_limit_exceeded',
+      }
+      return {
+        ok: false,
+        status: 402,
+        text: async () => JSON.stringify(payload),
+        json: async () => payload,
+      }
+    }
+    throw Error(path)
+  })
+
+  render(React.createElement(LiveProtocol, {
+    context: { embedded: true, auth: { role: 'owner' }, navigate },
+  }))
+  fireEvent.change(await screen.findByLabelText('Расшифровка'), {
+    target: { value: 'Анна: Подготовить смету.' },
+  })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+
+  await screen.findByText('Лимит авторазборов тарифа Free (3 в месяц) исчерпан.')
+  const planBtn = screen.getByRole('button', { name: 'Настроить тариф' })
+  fireEvent.click(planBtn)
+  expect(navigate).toHaveBeenCalledWith('/team')
+})

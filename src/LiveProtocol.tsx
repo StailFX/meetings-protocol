@@ -296,6 +296,10 @@ function remember(runId: string | null, embedded?: boolean) {
 
 function message(error: unknown, creating = false) {
   if (error instanceof ApiError) {
+    if (error.status === 402 || error.code === 'plan_limit_exceeded')
+      return error.userMessage && error.userMessage !== 'Сервис временно недоступен. Повторите позже.'
+        ? error.userMessage
+        : 'Лимит авторазборов тарифа исчерпан. Переключите команду на тариф Team в разделе «Команда».'
     if ((creating || error.code?.startsWith('provider_')) && (error.status === 429 || error.status === 503))
       return 'GigaChat сейчас недоступен. Повторите или выберите разбор без модели.'
     if (creating) return error.userMessage
@@ -665,6 +669,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
   const registryMode = Boolean(context?.embedded && context?.registryOnly)
   const [waiting, setWaiting] = useState(false)
   const [liveProgress, setLiveProgress] = useState<{ event: RunProgressEvent; completed: number } | null>(null)
+  const [planLimitError, setPlanLimitError] = useState(false)
   const [params] = useState(() => startParams(context?.route, registryMode))
   const [run, setRun] = useState<Run | null>(null)
   const [registryQuery, setRegistryQuery] = useState('')
@@ -920,6 +925,7 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
     if (!canEdit || locked.current) return
     locked.current = true
     setFieldErrors({})
+    setPlanLimitError(false)
     dispatch(setBusy(true))
     dispatch(clearFeedback())
     try {
@@ -941,6 +947,9 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
         }
       } else {
         if (!run && err instanceof ApiError && err.fields) setFieldErrors(err.fields)
+        setPlanLimitError(
+          err instanceof ApiError && (err.status === 402 || err.code === 'plan_limit_exceeded'),
+        )
         dispatch(setError(message(err, !run)))
       }
     } finally {
@@ -1426,7 +1435,17 @@ function LiveProtocolInner({ boardUrl, aiParseEnabled, context }: LiveProtocolPr
         )}
         {error && (
           <AlertBanner role="alert" className="protocol-alert">
-            {error}
+            <span>{error}</span>
+            {planLimitError && context?.navigate && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => context.navigate?.('/team')}
+              >
+                Настроить тариф
+              </Button>
+            )}
           </AlertBanner>
         )}
         {notice && (

@@ -178,7 +178,12 @@ export const ActionBar = styled.nav`
   }
 `
 
-export const AlertBanner = styled.p`
+export const AlertBanner = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
   margin: 0 0 16px;
   padding: 12px 16px;
   border-radius: 12px;

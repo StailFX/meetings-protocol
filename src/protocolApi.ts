@@ -503,7 +503,17 @@ export function protocolCommands(onUnauthorized?: () => void, userId?: string) {
 
       if (!res.ok) {
         const parsed = await parseJsonResponseSafe(res, () => timedOut)
-        const err = errorFromResponse(res.status, parsed.json, res.headers?.get?.('retry-after'))
+        const payload = parsed.json && typeof parsed.json === 'object' ? (parsed.json as { detail?: unknown; code?: unknown }) : null
+        const err =
+          res.status === 402 && typeof payload?.detail === 'string' && payload.detail.trim()
+            ? new ApiError({
+                kind: 'validation',
+                status: 402,
+                code: typeof payload.code === 'string' ? payload.code : 'plan_limit_exceeded',
+                userMessage: payload.detail.trim(),
+                debug: 'HTTP 402',
+              })
+            : errorFromResponse(res.status, parsed.json, res.headers?.get?.('retry-after'))
         if (err.kind === 'unauthorized') onUnauthorized?.()
         throw err
       }
