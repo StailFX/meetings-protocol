@@ -744,6 +744,8 @@ def change_password(
     password_hash = hash_password(body.newPassword)
     with auth.store.transaction("auth:session:" + member.user_id) as db:
         ex = auth.store.execute
+        ex(db, "UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL",
+           (time.time(), member.user_id))
         ex(db, "UPDATE users SET password_hash=? WHERE id=?", (password_hash, member.user_id))
         ex(db, "DELETE FROM auth_sessions WHERE user_id=?", (member.user_id,))
         token = auth.open_session(db, member.user_id, member.team_id)
@@ -755,7 +757,7 @@ def load_password_reset(store, db, token_hash):
     row = store.execute(
         db,
         "SELECT r.id,r.user_id,r.team_id,r.expires_at,r.used_at,u.email,u.name "
-        "FROM password_resets r JOIN users u ON u.id=r.user_id WHERE r.token_hash=?",
+        "FROM password_resets r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.created_by=r.user_id",
         (token_hash,),
     ).fetchone()
     if not row:
@@ -779,17 +781,17 @@ def create_password_reset(
     expires_at = now + RESET_TTL
     with auth.store.transaction("auth:team:" + member.team_id) as db:
         ex = auth.store.execute
-        role = target_role(auth.store, db, member.team_id, user_id)
-        if role == "owner" and user_id != member.user_id:
-            raise FlowError(403, "Нельзя сбросить пароль другого владельца.", code="forbidden")
+        if user_id != member.user_id:
+            raise FlowError(403, "Можно запросить ссылку только для себя.", code="forbidden")
+        target_role(auth.store, db, member.team_id, user_id)
         user_row = ex(db, "SELECT email,name FROM users WHERE id=?", (user_id,)).fetchone()
         if not user_row:
             raise FlowError(404, "Участник не найден.", code="member_not_found")
         target_email, target_name = user_row
         ex(
             db,
-            "UPDATE password_resets SET used_at=? WHERE user_id=? AND team_id=? AND used_at IS NULL",
-            (now, user_id, member.team_id),
+            "UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL",
+            (now, user_id),
         )
         ex(
             db,
@@ -836,6 +838,7 @@ def confirm_password_reset(
         )
         if used.rowcount != 1:
             raise FlowError(409, "Ссылка для сброса пароля уже использована.", code="reset_used")
+        ex(db, "UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL", (now, user_id))
         ex(db, "UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
         ex(db, "DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
         memberships = ex(
@@ -844,7 +847,7 @@ def confirm_password_reset(
             "WHERE m.user_id=? ORDER BY m.created_at, t.id",
             (user_id,),
         ).fetchall()
-        chosen = next((r for r in memberships if r[0] == team_id), memberships[0] if memberships else None)
+        chosen = next((r for r in memberships if r[0] == team_id), None)
         if not chosen:
             raise FlowError(403, "Вы не состоите ни в одной команде.", code="no_team")
         chosen_team_id, chosen_team_name, chosen_role = chosen

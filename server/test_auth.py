@@ -768,7 +768,11 @@ class AuthCase(unittest.TestCase):
             403,
         )
 
-        issued = owner.post(f"/api/team/members/{ids['member']}/password-reset", json={})
+        denied = owner.post(f"/api/team/members/{ids['member']}/password-reset", json={})
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn("token", denied.json())
+
+        issued = owner.post(f"/api/team/members/{ids['owner']}/password-reset", json={})
         self.assertEqual(issued.status_code, 200, issued.text)
         reset_data = issued.json()
         token = reset_data["token"]
@@ -783,7 +787,7 @@ class AuthCase(unittest.TestCase):
         self.assertEqual((wrong_email.status_code, wrong_email.json()["code"]), (403, "reset_email_mismatch"))
         weak = self.client(app).post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "member@example.com", "password": "tiny"},
+            json={"email": "owner@example.com", "password": "tiny"},
         )
         self.assertEqual(weak.status_code, 422)
 
@@ -791,27 +795,39 @@ class AuthCase(unittest.TestCase):
         fresh = self.client(app)
         done = fresh.post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "member@example.com", "password": "Reset-Strong1!"},
+            json={"email": "owner@example.com", "password": "Reset-Strong1!"},
         )
         self.assertEqual(done.status_code, 200, done.text)
-        self.assertEqual(done.json()["user"]["id"], ids["member"])
-        self.assertEqual(member.get("/api/auth/me").status_code, 401)
+        self.assertEqual(done.json()["user"]["id"], ids["owner"])
+        self.assertEqual(owner.get("/api/auth/me").status_code, 401)
         self.assertEqual(fresh.get("/api/auth/me").status_code, 200)
         # Single-use link rejects reuse.
         reuse = self.client(app).post(
             f"/api/auth/reset-password/{token}",
-            json={"email": "member@example.com", "password": "Another-Strong1!"},
+            json={"email": "owner@example.com", "password": "Another-Strong1!"},
         )
         self.assertEqual((reuse.status_code, reuse.json()["code"]), (409, "reset_used"))
 
         # Expired link rejected with 410.
-        second = owner.post(f"/api/team/members/{ids['member']}/password-reset", json={}).json()
+        second = fresh.post(f"/api/team/members/{ids['owner']}/password-reset", json={}).json()
         self.sql(app, "UPDATE password_resets SET expires_at=?", (time.time() - 1,))
         expired = self.client(app).post(
             f"/api/auth/reset-password/{second['token']}",
-            json={"email": "member@example.com", "password": "Another-Strong1!"},
+            json={"email": "owner@example.com", "password": "Another-Strong1!"},
         )
         self.assertEqual((expired.status_code, expired.json()["code"]), (410, "reset_expired"))
+
+        self.assertEqual(member.get("/api/auth/me").status_code, 200)
+
+    def test_password_change_invalidates_reset_link(self):
+        app, clients, ids = self.team()
+        owner = clients["owner"]
+        token = owner.post(f"/api/team/members/{ids['owner']}/password-reset", json={}).json()["token"]
+        changed = owner.post("/api/auth/password", json={"currentPassword": PASSWORD, "newPassword": "Owner-New123!"})
+        self.assertEqual(changed.status_code, 200)
+        result = self.client(app).post(f"/api/auth/reset-password/{token}", json={
+            "email": "owner@example.com", "password": "Other-Strong1!"})
+        self.assertEqual(result.status_code, 409)
 
     def test_member_open_task_counts_and_removal_reassignment(self):
         app, clients, ids = self.team()
