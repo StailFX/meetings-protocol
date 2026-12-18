@@ -918,3 +918,60 @@ class FlowTest(unittest.TestCase):
 
         # Empty search returns []
         self.assertEqual(self.client.get("/api/sources/search", params={"q": "   "}).json()["results"], [])
+
+    def test_question_close_answer_saved_digest_and_agenda_archive_delete(self):
+        # Create and close question with answer
+        q = self.client.post(
+            "/api/questions",
+            json={
+                "requestId": "ans-q1",
+                "meetingId": self.run["meetingId"],
+                "text": "На какую дату переносим запуск?",
+            },
+        ).json()
+        closed = self.client.post(
+            f"/api/questions/{q['id']}",
+            json={
+                "requestId": "ans-q1-close",
+                "expectedRevision": 1,
+                "status": "closed",
+                "answer": "Перенесли на 25 декабря по согласованию с клиентом",
+            },
+        )
+        self.assertEqual(closed.status_code, 200, closed.text)
+        self.assertEqual(closed.json()["status"], "closed")
+        self.assertEqual(closed.json()["answer"], "Перенесли на 25 декабря по согласованию с клиентом")
+        self.assertTrue(closed.json().get("closedAt"))
+
+        # Digest save & latest restore
+        self.assertIsNone(self.client.get("/api/followup/digest/latest").json()["digest"])
+        generated = self.client.post(
+            "/api/followup/digest",
+            json={"asOfDate": "2026-12-18", "mode": "manual"},
+        )
+        self.assertEqual(generated.status_code, 200, generated.text)
+        self.assertTrue(generated.json().get("savedAt"))
+        restored = self.client.get("/api/followup/digest/latest").json()["digest"]
+        self.assertEqual(restored["headline"], generated.json()["headline"])
+        self.assertEqual(restored["savedAt"], generated.json()["savedAt"])
+
+        # Agenda archive and delete
+        ag = self.client.post(
+            "/api/agendas",
+            json={
+                "requestId": "ag-save-1",
+                "expectedRevision": 0,
+                "id": "ag-del-1",
+                "title": "Еженедельный синк",
+                "date": "2026-12-23",
+                "budgetMinutes": "30",
+                "items": [{"id": "i1", "title": "Статус сметы", "lead": "Кира", "minutes": "10"}],
+            },
+        )
+        self.assertEqual(ag.status_code, 200, ag.text)
+        arch = self.client.patch("/api/agendas/ag-del-1", json={"archived": True})
+        self.assertEqual(arch.status_code, 200, arch.text)
+        self.assertTrue(arch.json()["archived"])
+        deleted = self.client.delete("/api/agendas/ag-del-1")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(self.client.get("/api/agendas/ag-del-1").status_code, 404)

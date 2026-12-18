@@ -189,6 +189,12 @@ class QuestionCreate(Command):
 
 class QuestionUpdate(Revision):
     status: Literal["open", "closed"]
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+
+
+class AgendaPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    archived: bool
 
 
 class AgendaRef(BaseModel):
@@ -221,6 +227,7 @@ class AgendaSave(Revision):
     date: str
     budgetMinutes: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10)]
     items: list[AgendaItemInput] = Field(max_length=100)
+    archived: bool | None = None
 
     @field_validator("date")
     @classmethod
@@ -969,7 +976,7 @@ def create_app(path=None):
                 refund_live_quota(team, slot)
             raise
 
-    def prepare_run_start(user, command: Start, on_progress=None):
+    def prepare_run_start(user, command: Start, on_progress=None, team_member=None):
         if (command.meetingId is None) != (command.sourceRevisionId is None):
             raise FlowError(422, "Укажите встречу и редакцию.")
         if command.meetingId:
@@ -980,19 +987,26 @@ def create_app(path=None):
             body = command.model_dump(exclude={"meetingId", "sourceRevisionId"})
             saved = None
 
+        enforce_plan = bool(team_member and not team_member.legacy and command.mode == "live")
+
         def run_builder():
+            if enforce_plan:
+                app.state.auth.check_plan_limit(team_member.team_id)
             kwargs = {}
             if command.mode == "live":
                 kwargs["existing_tasks"] = [
-                    t for t in store.list_items(user, "tasks") if t.get("status") != "done"
+                    t for t in store.list_items(user, "tasks") if t.get("status") != "done" and not t.get("archived")
                 ]
             if on_progress is not None:
                 kwargs["on_progress"] = on_progress
-            return (
+            built = (
                 build_run(body, saved, **kwargs)
                 if saved is not None
                 else build_run(body, **kwargs)
             )
+            if enforce_plan:
+                app.state.auth.record_live_run(team_member.team_id)
+            return built
 
         return lambda: store.start(
             user,
@@ -1002,7 +1016,7 @@ def create_app(path=None):
 
     @app.post("/api/runs")
     def start(command: Start, member: Member = writers):
-        return prepare_run_start(member.owner, command)()
+        return prepare_run_start(member.owner, command, team_member=member)()
 
     @app.post("/api/runs/stream")
     async def start_stream(request: Request, command: Start, member: Member = writers):
@@ -1019,7 +1033,7 @@ def create_app(path=None):
                 pass
 
         run_start = prepare_run_start(
-            member.owner, command, on_progress=lambda event: emit("progress", dict(event))
+            member.owner, command, on_progress=lambda event: emit("progress", dict(event)), team_member=member
         )
 
         def run_in_worker():
@@ -1221,14 +1235,22 @@ def create_app(path=None):
 
     @app.post("/api/questions/{question_id}")
     def update_question(question_id: str, command: QuestionUpdate, member: Member = contributors):
-        return store.update_question(member.owner, question_id, command.model_dump())
+        payload = command.model_dump(exclude_unset=True)
+        return store.update_question(
+            member.owner, question_id, payload, actor_name=getattr(member, "name", None)
+        )
+
+    @app.get("/api/followup/digest/latest")
+    def latest_followup_digest(meetingId: str | None = None, member: Member = readers):
+        scope = (meetingId or "").strip() or "all"
+        return {"digest": store.get_latest_digest(member.owner, scope)}
 
     @app.post("/api/followup/digest")
     def followup_digest(command: DigestRequest, member: Member = readers):
-        tasks_list = store.list_items(member.owner, "tasks")
+        tasks_list = [t for t in store.list_items(member.owner, "tasks") if not t.get("archived")]
         questions_list = store.list_items(member.owner, "questions")
         titles = meeting_titles(member.owner)
-        return run_with_assistant_quota(
+        digest = run_with_assistant_quota(
             member.owner,
             command.mode,
             "Превышен часовой лимит ИИ-помощника — сводка собрана по данным команды.",
@@ -1242,6 +1264,8 @@ def create_app(path=None):
                 fallback_reason=fallback_reason,
             ),
         )
+        scope = command.meetingId or "all"
+        return store.save_digest(member.owner, scope, digest)
 
     @app.get("/api/agendas")
     def list_agendas(member: Member = readers):
@@ -1276,7 +1300,15 @@ def create_app(path=None):
 
     @app.post("/api/agendas")
     def save_agenda(command: AgendaSave, member: Member = writers):
-        return store.save_agenda(member.owner, command.model_dump())
+        return store.save_agenda(member.owner, command.model_dump(exclude_none=True))
+
+    @app.patch("/api/agendas/{agenda_id}")
+    def patch_agenda(agenda_id: str, command: AgendaPatch, member: Member = writers):
+        return store.patch_agenda(member.owner, agenda_id, command.archived)
+
+    @app.delete("/api/agendas/{agenda_id}")
+    def delete_agenda(agenda_id: str, member: Member = writers):
+        return store.delete_agenda(member.owner, agenda_id)
 
     @app.post("/api/demo/seed")
     def seed_demo(member: Member = writers):

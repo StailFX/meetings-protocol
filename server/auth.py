@@ -76,7 +76,15 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS login_failures(
         key TEXT NOT NULL, at DOUBLE PRECISION NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS login_failures_key ON login_failures(key, at)",
+    """CREATE TABLE IF NOT EXISTS ai_usage(
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, month TEXT NOT NULL,
+        kind TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS ai_usage_owner_month ON ai_usage(owner, month, kind)",
+    """CREATE TABLE IF NOT EXISTS saved_digests(
+        owner TEXT NOT NULL, scope TEXT NOT NULL, data TEXT NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (owner, scope))""",
 ]
+PLAN_LIMITS = {"free": 3, "team": 30}
 LEGACY_TABLES = ("runs", "tasks", "questions", "agendas", "publications", "imported_revisions")
 
 
@@ -95,6 +103,7 @@ def setup_schema(store, db):
         db.execute(statement)
     _ensure_column(db, "invites", "id", "TEXT")
     _ensure_column(db, "invites", "revoked_at", "DOUBLE PRECISION")
+    _ensure_column(db, "teams", "plan", "TEXT NOT NULL DEFAULT 'team'")
     db.execute("UPDATE invites SET id=substr(token_hash, 1, 16) WHERE id IS NULL")
     db.execute("CREATE INDEX IF NOT EXISTS invites_id ON invites(team_id, id)")
     migrate_legacy_owners(store, db)
@@ -219,6 +228,11 @@ class TeamCreate(BaseModel):
 class TeamRename(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Name
+
+
+class TeamPlanUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan: Literal["free", "team"]
 
 
 class ProfileUpdate(BaseModel):
@@ -412,9 +426,47 @@ class Auth:
             samesite=self.samesite, path="/api", max_age=SESSION_TTL,
         )
 
+    def current_month(self):
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def team_billing(self, team_id):
+        rows = self.read("SELECT plan FROM teams WHERE id=?", (team_id,))
+        plan = rows[0][0] if rows and rows[0][0] in PLAN_LIMITS else "team"
+        month = self.current_month()
+        count_rows = self.read(
+            "SELECT COUNT(*) FROM ai_usage WHERE owner=? AND month=? AND kind='live_run'",
+            (team_id, month),
+        )
+        used = int(count_rows[0][0]) if count_rows else 0
+        return {
+            "plan": plan,
+            "monthlyRunsUsed": used,
+            "monthlyRunsLimit": PLAN_LIMITS[plan],
+        }
+
+    def check_plan_limit(self, team_id):
+        billing = self.team_billing(team_id)
+        if billing["monthlyRunsUsed"] >= billing["monthlyRunsLimit"]:
+            raise FlowError(
+                402,
+                "Месячный лимит авторазборов исчерпан. Переключите тариф в разделе «Команда» или используйте разбор по репликам.",
+                code="plan_limit_exceeded",
+            )
+
+    def record_live_run(self, team_id):
+        now = time.time()
+        month = self.current_month()
+        with self.store.transaction("auth:usage:" + team_id) as db:
+            self.store.execute(
+                db,
+                "INSERT INTO ai_usage(id,owner,month,kind,created_at) VALUES(?,?,?,?,?)",
+                (uid(), team_id, month, "live_run", now),
+            )
+
     def session_payload(self, member, token=None):
         teams = self.user_teams(member.user_id) if (not member.legacy and member.user_id) else None
-        payload = me_payload(member, teams=teams)
+        billing = self.team_billing(member.team_id) if not member.legacy else None
+        payload = me_payload(member, teams=teams, billing=billing)
         if token is not None:
             payload["sessionToken"] = token
         return payload
@@ -455,7 +507,7 @@ def team_auth(request: Request) -> Auth:
     return auth
 
 
-def me_payload(member, teams=None):
+def me_payload(member, teams=None, billing=None):
     if member.legacy:
         return {
             "mode": "legacy",
@@ -464,10 +516,13 @@ def me_payload(member, teams=None):
             "role": member.role,
             "permissions": PERMISSIONS[member.role],
         }
+    team_info = {"id": member.team_id, "name": member.team_name}
+    if billing:
+        team_info.update(billing)
     payload = {
         "mode": "team",
         "user": {"id": member.user_id, "email": member.email, "name": member.name},
-        "team": {"id": member.team_id, "name": member.team_name},
+        "team": team_info,
         "role": member.role,
         "permissions": PERMISSIONS[member.role],
     }
@@ -562,8 +617,7 @@ def logout(request: Request, response: Response, auth: Auth = Depends(team_auth)
 @router.get("/api/auth/me")
 def me(request: Request, member: Member = Depends(current_member)):
     auth: Auth = request.app.state.auth
-    teams = auth.user_teams(member.user_id) if (not member.legacy and member.user_id) else None
-    return me_payload(member, teams=teams)
+    return auth.session_payload(member)
 
 
 @router.get("/api/auth/teams")
@@ -1042,3 +1096,24 @@ def remove_member(
         ex(db, "DELETE FROM memberships WHERE team_id=? AND user_id=?", (member.team_id, user_id))
         ex(db, "DELETE FROM auth_sessions WHERE team_id=? AND user_id=?", (member.team_id, user_id))
     return {"members": auth.members(member.team_id), "reassignedTasks": reassigned_tasks}
+
+
+@router.get("/api/team/billing")
+def get_team_billing(
+    member: Member = Depends(current_member),
+    auth: Auth = Depends(team_auth),
+):
+    return auth.team_billing(member.team_id)
+
+
+@router.patch("/api/team/plan")
+def update_team_plan(
+    body: TeamPlanUpdate,
+    member: Member = Depends(require_role("owner")),
+    auth: Auth = Depends(team_auth),
+):
+    with auth.store.transaction("auth:team:" + member.team_id) as db:
+        auth.store.execute(
+            db, "UPDATE teams SET plan=? WHERE id=?", (body.plan, member.team_id)
+        )
+    return auth.session_payload(member)

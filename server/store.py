@@ -1115,7 +1115,7 @@ class Store:
             reassigned += 1
         return reassigned
 
-    def update_question(self, owner, question_id, body):
+    def update_question(self, owner, question_id, body, actor_name=None):
         with self.transaction(owner) as db:
             operation = "question:" + question_id
             fingerprint, previous = self.receipt(db, owner, body, operation)
@@ -1134,6 +1134,20 @@ class Store:
                     409, "Вопрос уже изменился. Обновите страницу и повторите действие."
                 )
             question["status"] = body["status"]
+            if body["status"] == "closed":
+                ans = (body.get("answer") or "").strip()
+                if ans:
+                    question["answer"] = ans
+                else:
+                    question.pop("answer", None)
+                question["closedAt"] = _now_iso()
+                if actor_name:
+                    question["closedBy"] = actor_name
+            else:
+                question.pop("closedAt", None)
+                question.pop("closedBy", None)
+                if "answer" in body and not (body.get("answer") or "").strip():
+                    question.pop("answer", None)
             question["revision"] += 1
             self.execute(
                 db,
@@ -1151,6 +1165,27 @@ class Store:
                 ),
             )
             return question
+
+    def save_digest(self, owner, scope, digest):
+        saved = dict(digest, savedAt=_now_iso())
+        now = time.time()
+        with self.transaction(owner) as db:
+            self.execute(
+                db,
+                "INSERT INTO saved_digests(owner,scope,data,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(owner,scope) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                (owner, scope, encode(saved), now),
+            )
+        return saved
+
+    def get_latest_digest(self, owner, scope):
+        with closing(self.connect()) as db:
+            row = self.execute(
+                db,
+                "SELECT data FROM saved_digests WHERE owner=? AND scope=?",
+                (owner, scope),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
 
     def get_agenda(self, owner, agenda_id):
         with closing(self.connect()) as db:
@@ -1189,6 +1224,7 @@ class Store:
                 "date": body["date"],
                 "budgetMinutes": body["budgetMinutes"],
                 "items": body["items"],
+                "archived": bool(body.get("archived", stored.get("archived", False) if stored else False)),
                 "revision": current_rev + 1,
             }
             if stored:
@@ -1214,6 +1250,39 @@ class Store:
                 ),
             )
             return saved
+
+    def patch_agenda(self, owner, agenda_id, archived):
+        with self.transaction(owner) as db:
+            row = self.execute(
+                db,
+                "SELECT data FROM agendas WHERE owner=? AND id=?",
+                (owner, agenda_id),
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Повестка не найдена.")
+            agenda = json.loads(row[0])
+            agenda["archived"] = bool(archived)
+            agenda["revision"] = agenda.get("revision", 0) + 1
+            self.execute(
+                db,
+                "UPDATE agendas SET data=? WHERE owner=? AND id=?",
+                (encode(agenda), owner, agenda_id),
+            )
+            return agenda
+
+    def delete_agenda(self, owner, agenda_id):
+        with self.transaction(owner) as db:
+            row = self.execute(
+                db,
+                "SELECT 1 FROM agendas WHERE owner=? AND id=?",
+                (owner, agenda_id),
+            ).fetchone()
+            if not row:
+                raise FlowError(404, "Повестка не найдена.")
+            self.execute(
+                db, "DELETE FROM agendas WHERE owner=? AND id=?", (owner, agenda_id)
+            )
+        return {"deleted": True, "id": agenda_id}
 
     def seed_demo(self, owner, members=None):
         """Idempotently load canonical TZ meetings, tasks, questions, and sample agenda."""

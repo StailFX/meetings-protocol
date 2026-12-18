@@ -888,6 +888,76 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(listed[0]["id"], auth.digest(made["token"])[:16])
         self.assertEqual(listed[0]["status"], "active")
 
+    def test_team_plan_billing_switch_and_free_monthly_live_run_limit(self):
+        from unittest.mock import patch
+
+        _, clients, _ = self.team()
+        owner = clients["owner"]
+        lead = clients["lead"]
+
+        # Default plan is team (0/30)
+        me = owner.get("/api/auth/me").json()
+        self.assertEqual(me["team"]["plan"], "team")
+        self.assertEqual(me["team"]["monthlyRunsUsed"], 0)
+        self.assertEqual(me["team"]["monthlyRunsLimit"], 30)
+
+        # Non-owner cannot switch plan
+        self.assertEqual(lead.patch("/api/team/plan", json={"plan": "free"}).status_code, 403)
+
+        # Owner switches to free (0/3)
+        switched = owner.patch("/api/team/plan", json={"plan": "free"})
+        self.assertEqual(switched.status_code, 200, switched.text)
+        self.assertEqual(switched.json()["team"]["plan"], "free")
+        self.assertEqual(switched.json()["team"]["monthlyRunsLimit"], 3)
+
+        # 3 live runs succeed, 4th fails with 402 plan_limit_exceeded
+        fake_analysis = {"actions": [], "decisions": [], "openQuestions": []}
+        with patch("server.provider.analyze", return_value=fake_analysis):
+            for idx in range(3):
+                r = owner.post(
+                    "/api/runs",
+                    json={
+                        "requestId": f"plan-live-{idx}",
+                        "transcript": f"Анна: Тест {idx}.",
+                        "participants": ["Анна"],
+                        "mode": "live",
+                        "meetingDate": "2026-12-18",
+                        "timeZone": "Europe/Moscow",
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+            # Idempotent replay of run #2 must NOT fail with 402
+            replay = owner.post(
+                "/api/runs",
+                json={
+                    "requestId": "plan-live-2",
+                    "transcript": "Анна: Тест 2.",
+                    "participants": ["Анна"],
+                    "mode": "live",
+                    "meetingDate": "2026-12-18",
+                    "timeZone": "Europe/Moscow",
+                },
+            )
+            self.assertEqual(replay.status_code, 200, replay.text)
+            blocked = owner.post(
+                "/api/runs",
+                json={
+                    "requestId": "plan-live-4",
+                    "transcript": "Анна: Четвёртый разбор.",
+                    "participants": ["Анна"],
+                    "mode": "live",
+                    "meetingDate": "2026-12-18",
+                    "timeZone": "Europe/Moscow",
+                },
+            )
+            self.assertEqual(blocked.status_code, 402, blocked.text)
+            self.assertEqual(blocked.json()["code"], "plan_limit_exceeded")
+
+        # Switching back to team lifts the limit cleanly (3/30)
+        upgraded = owner.patch("/api/team/plan", json={"plan": "team"}).json()
+        self.assertEqual(upgraded["team"]["monthlyRunsUsed"], 3)
+        self.assertEqual(upgraded["team"]["monthlyRunsLimit"], 30)
+
 
 @unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")
 class PostgresAuthCase(AuthCase):
