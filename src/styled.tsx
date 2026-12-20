@@ -677,8 +677,8 @@ export const NoteActions = styled.div`
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 10px;
+  margin-top: 10px;
 `
 
 export const HeroActions = styled.div`

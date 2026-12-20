@@ -38,6 +38,7 @@ import {
   setError,
   setNotice,
   setProvider,
+  type ProtocolProvider,
   setRuns,
   setSelectedRunId,
   type AppDispatch,
@@ -103,6 +104,7 @@ export type ProtocolContext = {
     auth?: boolean
     aiParse?: boolean
   }
+  appConfig?: { defaultProvider?: ProtocolProvider }
   navigate?: (path: string) => void
   onChanged?: (entity: 'run' | 'task' | 'question') => void
   services?: {
@@ -2093,6 +2095,7 @@ export default function LiveProtocol(props: LiveProtocolProps) {
       ? null
       : createProtocolStore({
           aiParseEnabled: props.aiParseEnabled ?? props.context?.flags?.aiParse ?? true,
+          provider: props.context?.appConfig?.defaultProvider,
         }),
   )
 
