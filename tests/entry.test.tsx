@@ -19,12 +19,13 @@ test('embedded hosts can edit a demo independently and dispose one without distu
   const title = within(first).getAllByLabelText('Формулировка')[0]
   fireEvent.change(title, { target: { value: 'Согласовать договор' } })
   expect(within(first).getByDisplayValue('Согласовать договор')).toBe(title)
+  expect(within(second).getAllByLabelText('Формулировка').length).toBeGreaterThan(0)
   expect(within(second).queryByDisplayValue('Согласовать договор')).toBeNull()
   act(() => hosts[0].unmount())
-  expect(within(first).queryByRole('main')).toBeNull()
+  expect(within(first).queryByDisplayValue('Согласовать договор')).toBeNull()
   expect(within(second).getByRole('link', { name: 'Вернуться к протоколу' }).getAttribute('href')).toBe('/protocols')
   act(() => hosts[1].unmount())
-  expect(within(second).queryByRole('main')).toBeNull()
+  expect(within(second).queryByRole('link', { name: 'Вернуться к протоколу' })).toBeNull()
 })
 
 test('standalone replacement survives a late runtime response and can be unmounted', async () => {

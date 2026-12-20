@@ -1145,7 +1145,7 @@ test('registryOnly embedded mode renders filterable protocol registry and naviga
   expect(navigate).toHaveBeenCalledWith('/meetings')
 })
 
-test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-save on publish', async () => {
+function renderEditableRun(notes: Partial<Pick<Run, 'decisions' | 'openQuestions'>> = {}) {
   const navigate = jest.fn()
   let current: Run = {
     ...base,
@@ -1153,13 +1153,11 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
       { ...base.actions[0], assignee: 'Анна', dueDate: '2026-12-15' },
       { ...base.actions[1], assignee: 'Олег', dueDate: '2026-12-16' },
     ],
-    decisions: [{ id: 'd1', text: 'Фиксируем релиз', segmentId: 's1' }],
-    openQuestions: [{ id: 'q1', text: 'Кто ведёт демо?', segmentId: 's1' }],
+    ...notes,
   }
-  const calls: [string, string][] = []
+  let published: { id: string; title: string }[] = []
   fetchMock.mockImplementation(async (path, opts = {}) => {
     const method = (opts.method || 'GET').toUpperCase()
-    calls.push([method, path])
     if (path === '/api/runs/run1' && method === 'GET') return response(current)
     if (path === '/api/runs/run1/actions' && method === 'POST') {
       const body = readBody<Fields>(opts)
@@ -1199,6 +1197,9 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
     }
     if (path === '/api/runs/run1/publish' && method === 'POST') {
       const body = readBody<PublishCommand>(opts)
+      published = current.actions
+        .filter(action => body.proposalIds.includes(action.id))
+        .map(({ id, title }) => ({ id, title }))
       current = {
         ...current,
         revision: current.revision + 1,
@@ -1212,38 +1213,59 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
   render(React.createElement(LiveProtocol, {
     context: { embedded: true, route: '/protocols/run1', auth: { role: 'owner' }, navigate },
   }))
-  const cards = await screen.findAllByRole('article')
-  // Dismiss second action -> moves into Отклонённые предложения
-  fireEvent.click(within(cards[1]).getByRole('button', { name: 'Не поручение' }))
-  await screen.findByText('Предложение скрыто в «Отклонённые».')
-  expect(screen.getAllByRole('article').length).toBe(1)
+  return { navigate, publishedActions: () => published }
+}
 
-  // Add manual action
-  fireEvent.click(screen.getByRole('button', { name: '+ Добавить поручение' }))
+test('a dismissed action can be restored without losing its assignee', async () => {
+  renderEditableRun()
+  const action = { name: 'Подготовить макет' }
+  const card = await screen.findByRole('article', action)
+  fireEvent.click(within(card).getByRole('button', { name: 'Не поручение' }))
+  const rejected = await screen.findByText(/Отклонённые предложения \(/)
+  expect(screen.queryByRole('article', action)).toBeNull()
+  expect(screen.getByRole('article', { name: 'Отправить смету' })).toBeTruthy()
+  fireEvent.click(rejected)
+  fireEvent.click(screen.getByRole('button', { name: 'Вернуть' }))
+  const restored = await screen.findByRole('article', action)
+  expect(within(restored).getByLabelText('Исполнитель').textContent).toContain('Олег')
+})
+
+test('adding a manual action makes the submitted title available for editing', async () => {
+  renderEditableRun()
+  fireEvent.click(await screen.findByRole('button', { name: '+ Добавить поручение' }))
   fireEvent.change(screen.getByLabelText(/Формулировка поручения/), { target: { value: 'Согласовать договор' } })
   fireEvent.click(screen.getByRole('button', { name: 'Добавить' }))
-  await screen.findByText('Поручение добавлено в протокол.')
-  expect(screen.getAllByRole('article').length).toBe(2)
+  const card = await screen.findByRole('article', { name: 'Согласовать договор' })
+  expect(within(card).getByDisplayValue('Согласовать договор')).toBeTruthy()
+})
 
-  // Delete AI noise open question
-  const qSection = screen.getByRole('heading', { name: 'Открытые вопросы' }).closest('section')
-  if (!qSection) throw new Error('Missing open questions section')
-  fireEvent.click(within(qSection).getByRole('button', { name: 'Удалить' }))
+test('deleting a question removes its text from the protocol', async () => {
+  renderEditableRun({ openQuestions: [{ id: 'q1', text: 'Кто ведёт демо?', segmentId: 's1' }] })
+  await screen.findByText('Кто ведёт демо?')
+  fireEvent.click(screen.getByRole('button', { name: 'Удалить' }))
   await screen.findByText('Открытый вопрос удалён.')
+  expect(screen.queryByText('Кто ведёт демо?')).toBeNull()
+})
 
-  // Seamless auto-save on publish: edit a1 without clicking Сохранить правки, check checkbox, click Опубликовать выбранные
-  const firstCard = screen.getAllByRole('article')[0]
-  fireEvent.change(within(firstCard).getByLabelText<HTMLInputElement>('Формулировка'), { target: { value: 'Отправить обновлённую смету' } })
-  const checkbox = within(firstCard).getByRole('checkbox', { name: 'Выбрать к публикации' })
-  expect(checkbox.getAttribute('aria-disabled')).toBeNull()
-  fireEvent.click(checkbox)
+test('editing a decision replaces the previous wording with the saved text', async () => {
+  renderEditableRun({ decisions: [{ id: 'd1', text: 'Фиксируем релиз', segmentId: 's1' }] })
+  await screen.findByText('Фиксируем релиз')
+  fireEvent.click(screen.getByRole('button', { name: 'Изменить' }))
+  fireEvent.change(await screen.findByDisplayValue('Фиксируем релиз'), { target: { value: 'Переносим релиз' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+  await screen.findByText('Переносим релиз')
+  expect(screen.queryByText('Фиксируем релиз')).toBeNull()
+})
+
+test('publishing saves pending edits first and opens only the selected task on the board', async () => {
+  const { navigate, publishedActions } = renderEditableRun()
+  const card = within(await screen.findByRole('article', { name: 'Отправить смету' }))
+  const title = 'Отправить обновлённую смету'
+  fireEvent.change(card.getByLabelText('Формулировка'), { target: { value: title } })
+  fireEvent.click(card.getByRole('checkbox', { name: 'Выбрать к публикации' }))
   fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
-  await screen.findByText('Выбранные поручения опубликованы.')
-  expect(calls.some(([m, p]) => m === 'POST' && p === '/api/runs/run1/answer')).toBe(true)
-  expect(calls.some(([m, p]) => m === 'POST' && p === '/api/runs/run1/publish')).toBe(true)
-
-  // Direct link to published task
-  fireEvent.click(screen.getByRole('button', { name: 'Открыть на доске ↗' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Открыть на доске ↗' }))
+  expect(publishedActions()).toEqual([{ id: 'a1', title }])
   expect(navigate).toHaveBeenCalledWith('/board/tasks/task-a1')
 })
 
