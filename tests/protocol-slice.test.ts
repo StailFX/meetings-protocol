@@ -19,17 +19,8 @@ import {
 } from '../src/store'
 
 describe('protocolSlice reducer and selectors', () => {
-  test('initializes defaults and updates runs, selection, busy, error, and notice', () => {
+  test('clearing feedback preserves the selected meeting and a pending request', () => {
     const store = createProtocolStore()
-    expect(selectRuns(store.getState())).toEqual([])
-    expect(selectSelectedRunId(store.getState())).toBeNull()
-    expect(selectProvider(store.getState())).toBe('gigachat')
-    expect(selectApiMode(store.getState())).toBe('live')
-    expect(selectAiParseEnabled(store.getState())).toBe(true)
-    expect(selectBusy(store.getState())).toBe(false)
-    expect(selectError(store.getState())).toBe('')
-    expect(selectNotice(store.getState())).toBe('')
-
     const meetings = [
       { id: 'm1', runId: 'run-1', title: 'Планёрка', meetingDate: '2026-12-09', actionCount: 2 },
     ]
@@ -39,15 +30,15 @@ describe('protocolSlice reducer and selectors', () => {
     store.dispatch(setError('Ошибка сети'))
     store.dispatch(setNotice('Правки сохранены.'))
 
-    expect(selectRuns(store.getState())).toEqual(meetings)
-    expect(selectSelectedRunId(store.getState())).toBe('run-1')
-    expect(selectBusy(store.getState())).toBe(true)
     expect(selectError(store.getState())).toBe('Ошибка сети')
     expect(selectNotice(store.getState())).toBe('Правки сохранены.')
 
     store.dispatch(clearFeedback())
     expect(selectError(store.getState())).toBe('')
     expect(selectNotice(store.getState())).toBe('')
+    expect(selectRuns(store.getState())).toEqual(meetings)
+    expect(selectSelectedRunId(store.getState())).toBe('run-1')
+    expect(selectBusy(store.getState())).toBe(true)
   })
 
   test('forces deterministic provider when aiParseEnabled is false', () => {

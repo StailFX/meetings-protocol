@@ -8,13 +8,16 @@ afterEach(() => {
   history.replaceState(null, '', '/')
 })
 
-test('embedded hosts can edit a demo independently and dispose one without disturbing the other', () => {
+test('embedded hosts can edit a demo independently and dispose one without disturbing the other', async () => {
+  const protocol = await import('../src/entry')
+  // RemoteSlot rejects incompatible exports before it can call mount.
+  expect(protocol).toMatchObject({ contractVersion: 1, mount: expect.any(Function) })
   history.replaceState(null, '', '/protocols?demo=1')
   const first = document.body.appendChild(document.createElement('div'))
   const second = document.body.appendChild(document.createElement('div'))
   const hosts: { unmount(): void }[] = []
   act(() => {
-    hosts.push(mount(first, { embedded: true }), mount(second, { embedded: true }))
+    hosts.push(protocol.mount(first, { embedded: true }), protocol.mount(second, { embedded: true }))
   })
   const title = within(first).getAllByLabelText('Формулировка')[0]
   fireEvent.change(title, { target: { value: 'Согласовать договор' } })
