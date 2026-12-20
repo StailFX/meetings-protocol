@@ -1,13 +1,14 @@
 /** @jest-environment jsdom */
+import React from 'react'
+import { render, screen, within, fireEvent } from '@testing-library/react'
+import Screen from '../src/Screen'
+import sample from '../fixtures/gigachat_sample.json'
+
 beforeEach(() => {
   jest.useFakeTimers()
   jest.setSystemTime(new Date('2026-12-11T12:00:00Z'))
 })
-afterEach(() => jest.useRealTimers())
-const React = require('react')
-const { render, screen, within, fireEvent } = require('@testing-library/react')
-const Screen = require('../src/Screen').default
-const sample = require('../fixtures/gigachat_sample.json')
+afterEach(() => { jest.useRealTimers() })
 
 test('a fixture draft shows both actions, their evidence, the decision and the open question', () => {
   render(React.createElement(Screen))
@@ -17,6 +18,7 @@ test('a fixture draft shows both actions, their evidence, the decision and the o
   expect(within(cards[0]).getByLabelText('Срок').textContent).toBe('11 декабря 2026')
   for (const [index, proposal] of sample.expectedAnalysis.proposedActions.entries()) {
     const source = sample.segments.find(segment => segment.id === proposal.segmentId)
+    if (!source) throw new Error(`Missing fixture segment ${proposal.segmentId}`)
     expect(within(cards[index]).getByText(source.text)).toBeTruthy()
   }
   expect(screen.getByText(sample.expectedAnalysis.decisions[0].text)).toBeTruthy()

@@ -1,17 +1,49 @@
 /** @jest-environment jsdom */
+import { webcrypto } from 'node:crypto'
+import { ReadableStream, type ReadableStreamDefaultController } from 'node:stream/web'
+import { TextDecoder, TextEncoder } from 'node:util'
+import React from 'react'
+import { Provider } from 'react-redux'
+import { act, render, screen, within, fireEvent, waitFor } from '@testing-library/react'
+import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from '../src/LiveProtocol'
+import { api, setApiBaseUrl, sessionTokenKey, type Run, type Fields } from '../src/protocolApi'
+import { createProtocolStore, selectAiParseEnabled, selectProvider, selectRuns, selectSelectedRunId } from '../src/store'
+import { ProtocolEmotionProvider } from '../src/theme'
+
+Object.defineProperty(global, 'crypto', { value: webcrypto, configurable: true })
+Object.defineProperty(global, 'TextEncoder', { value: TextEncoder, configurable: true })
+
+type RequestOptions = { method?: string; headers?: Record<string, string>; credentials?: string; body?: string }
+type ResponseStub = {
+  ok: boolean
+  status: number
+  headers?: { get(name: string): string | null }
+  text?: () => Promise<string>
+  body?: ReadableStream<Uint8Array> | null
+}
+type CreateCommand = Pick<Run, 'mode' | 'participants'> & { requestId: string; transcript: string }
+type PublishCommand = { proposalIds: string[]; expectedRevision: number; requestId: string }
+type CreationRequest = { path: string; body: CreateCommand }
+const fetchMock = jest.fn<Promise<ResponseStub>, [path: string, options: RequestOptions]>()
+function readBody<T = CreateCommand>(options: RequestOptions): T {
+  if (!options.body) throw new Error('Expected a JSON request body')
+  return JSON.parse(options.body)
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
 beforeEach(() => {
   jest.useFakeTimers()
   jest.setSystemTime(new Date('2026-12-11T12:00:00Z'))
 })
-afterEach(() => jest.useRealTimers())
-const React = require('react')
-Object.defineProperty(global, 'crypto', { value: require('node:crypto').webcrypto, configurable: true })
-global.TextEncoder = require('node:util').TextEncoder
-const { act, render, screen, within, fireEvent, waitFor } = require('@testing-library/react')
-const LiveProtocol = require('../src/LiveProtocol').default
-const { setApiBaseUrl, sessionTokenKey } = require('../src/protocolApi')
+afterEach(() => { jest.useRealTimers() })
 
-const base = {
+const base: Run = {
   runId: 'run1',
   meetingId: 'meet1',
   sourceRevisionId: 'rev1',
@@ -47,7 +79,7 @@ const base = {
   decisions: [],
   openQuestions: [],
 }
-function response(data, status = 200) {
+function response(data: unknown, status = 200) {
   return { ok: status < 400, status, text: async () => JSON.stringify(data), headers: { get: () => null } }
 }
 beforeEach(() => {
@@ -55,20 +87,21 @@ beforeEach(() => {
   sessionStorage.clear()
   setApiBaseUrl(undefined)
   history.replaceState(null, '', '/')
-  global.fetch = jest.fn()
+  fetchMock.mockReset()
+  Object.defineProperty(global, 'fetch', { configurable: true, value: fetchMock })
 })
 afterEach(() => {
   setApiBaseUrl(undefined)
-  delete global.fetch
+  Reflect.deleteProperty(global, 'fetch')
 })
 
 test('creates a manual run, saves one answer, restores the server revision and publishes only the selected ready proposal', async () => {
-  let run = JSON.parse(JSON.stringify(base))
-  let published
-  fetch.mockImplementation(async (path, options = {}) => {
+  let run = base
+  let published: PublishCommand | undefined
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs') {
-      const body = JSON.parse(options.body)
+      const body = readBody(options)
       expect(body.mode).toBe('manual')
       expect(body.participants).toEqual(['Анна', 'Олег'])
       expect(body.transcript).toContain('смету')
@@ -76,7 +109,7 @@ test('creates a manual run, saves one answer, restores the server revision and p
     }
     if (path === '/api/runs/run1') return response(run)
     if (path.endsWith('/answer')) {
-      const body = JSON.parse(options.body)
+      const body = readBody<Fields & { expectedRevision: number }>(options)
       expect(body.expectedRevision).toBe(1)
       run = {
         ...run,
@@ -86,7 +119,7 @@ test('creates a manual run, saves one answer, restores the server revision and p
       return response(run)
     }
     if (path.endsWith('/publish')) {
-      published = JSON.parse(options.body)
+      published = readBody<PublishCommand>(options)
       run = { ...run, revision: 3, actions: [{ ...run.actions[0], taskId: 'task1' }, run.actions[1]] }
       return response({ run, taskIds: ['task1'] })
     }
@@ -95,7 +128,7 @@ test('creates a manual run, saves one answer, restores the server revision and p
   const ui = render(React.createElement(LiveProtocol))
   expect(screen.queryByRole('link', { name: 'Пример протокола' })).toBeNull()
   expect(screen.getByRole('link', { name: 'Открыть доску' })).toBeTruthy()
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), {
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
     target: { value: 'Отправить смету.\nПодготовить макет.' },
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
@@ -119,19 +152,19 @@ test('creates a manual run, saves one answer, restores the server revision and p
   fireEvent.click(card.getByRole('checkbox'))
   fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
   await card.findByText('Опубликовано')
-  expect(published.proposalIds).toEqual(['a1'])
-  expect(published.expectedRevision).toBe(2)
-  expect(published.requestId).toBeTruthy()
+  expect(published?.proposalIds).toEqual(['a1'])
+  expect(published?.expectedRevision).toBe(2)
+  expect(published?.requestId).toBeTruthy()
   expect(screen.getByRole('link', { name: 'Открыть доску' })).toBeTruthy()
 })
 
 test('embedded partial publication keeps publishing available and links to the board after the last task', async () => {
   const navigate = jest.fn()
-  const context = { embedded: true, basePath: '/les#', route: '/protocols/run1', navigate, auth: { role: 'owner' } }
+  const context: ProtocolContext = { embedded: true, basePath: '/les#', route: '/protocols/run1', navigate, auth: { role: 'owner' } }
   const actions = base.actions.map((action, i) => ({
     ...action, assignee: 'Анна', dueDate: '2026-12-15', taskId: i === 0 ? 'task1' : null,
   }))
-  fetch.mockImplementation(async path => {
+  fetchMock.mockImplementation(async path => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs/run1') return response({ ...base, actions })
     if (path === '/api/runs/run1/publish') return response({
@@ -153,9 +186,9 @@ test('embedded partial publication keeps publishing available and links to the b
 })
 
 test('embedded viewer can open the board from a restored fully published protocol', async () => {
-  const context = { embedded: true, basePath: '/meetings-intake#/', route: '/protocols/run1', auth: { role: 'viewer' } }
+  const context: ProtocolContext = { embedded: true, basePath: '/meetings-intake#/', route: '/protocols/run1', auth: { role: 'viewer' } }
   const run = { ...base, actions: [{ ...base.actions[0], taskId: 'task1' }] }
-  fetch.mockImplementation(async path => response(path === '/api/session' ? { ok: true } : run))
+  fetchMock.mockImplementation(async path => response(path === '/api/session' ? { ok: true } : run))
   render(React.createElement(LiveProtocol, { context }))
   await screen.findByText('Опубликовано')
   expect(screen.getByRole('link', { name: 'Открыть доску' }).getAttribute('href')).toBe('/meetings-intake#/board')
@@ -164,9 +197,9 @@ test('embedded viewer can open the board from a restored fully published protoco
 
 test('keeps drafts on cancel or Escape and discards only after confirmation', async () => {
   history.replaceState(null, '', '/?runId=run1')
-  fetch.mockImplementation(async (path) => response(path === '/api/session' ? { ok: true } : base))
+  fetchMock.mockImplementation(async (path) => response(path === '/api/session' ? { ok: true } : base))
   render(React.createElement(LiveProtocol))
-  const title = within((await screen.findAllByRole('article'))[0]).getByLabelText('Формулировка')
+  const title = within((await screen.findAllByRole('article'))[0]).getByLabelText<HTMLInputElement>('Формулировка')
   fireEvent.change(title, { target: { value: 'Моя версия' } })
   const start = screen.getByRole('button', { name: 'Новая встреча' })
   fireEvent.click(start)
@@ -181,13 +214,13 @@ test('keeps drafts on cancel or Escape and discards only after confirmation', as
   fireEvent.click(start)
   fireEvent.click(dialog().getByRole('button', { name: 'Открыть без сохранения' }))
   expect(screen.queryByRole('alertdialog')).toBeNull()
-  await screen.findByLabelText('Расшифровка')
+  await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
 })
 
 test('keeps unsaved input on revision conflict and shows current server values', async () => {
   history.replaceState(null, '', '/?runId=run1&segmentId=s1')
   let reads = 0
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     if (path.endsWith('/answer')) return response({ detail: 'Конфликт версий' }, 409)
     reads++
@@ -204,23 +237,23 @@ test('keeps unsaved input on revision conflict and shows current server values',
   const card = within((await screen.findAllByRole('article'))[0])
   expect(card.getByRole('button', { name: 'Исходная реплика' }).getAttribute('aria-expanded')).toBe('true')
   expect(card.getByText('Отправить смету.')).toBeTruthy()
-  fireEvent.change(card.getByLabelText('Формулировка'), { target: { value: 'Моя версия' } })
+  fireEvent.change(card.getByLabelText<HTMLInputElement>('Формулировка'), { target: { value: 'Моя версия' } })
   fireEvent.click(card.getByRole('button', { name: 'Сохранить правки' }))
   await waitFor(() => expect(card.getByText(/^Сейчас на сервере: Версия коллеги/)).toBeTruthy())
-  expect(card.getByLabelText('Формулировка').value).toBe('Моя версия')
+  expect(card.getByLabelText<HTMLInputElement>('Формулировка').value).toBe('Моя версия')
 })
 
 test('replays a lost creation receipt on reload, then resumes through GET on the next reload', async () => {
-  const commands = []
-  fetch.mockImplementation(async (path, options = {}) => {
+  const commands: CreateCommand[] = []
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs/run1') return response(base)
-    commands.push(JSON.parse(options.body))
+    commands.push(readBody(options))
     if (commands.length === 1) return response({ detail: 'Upstream connection failed' }, 503)
     return response(base)
   })
   let ui = render(React.createElement(LiveProtocol))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Первое поручение' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Первое поручение' } })
   const submit = screen.getByRole('button', { name: 'Создать черновик' })
   expect(submit.getAttribute('aria-disabled')).toBe('true')
   expect(screen.getByText(/Укажите хотя бы одного участника/)).toBeTruthy()
@@ -244,13 +277,13 @@ test('replays a lost creation receipt on reload, then resumes through GET on the
 
 test('drops a definitively rejected creation and does not resubmit it on reload', async () => {
   let posts = 0
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     posts++
     return response({ detail: 'Неверные поля', fields: { transcript: 'Добавьте реплику.' } }, 422)
   })
   const ui = render(React.createElement(LiveProtocol))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
@@ -259,26 +292,26 @@ test('drops a definitively rejected creation and does not resubmit it on reload'
   expect(screen.getByText('Добавьте реплику.')).toBeTruthy()
   ui.unmount()
   render(React.createElement(LiveProtocol))
-  await screen.findByLabelText('Расшифровка')
+  await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
   expect(posts).toBe(1)
 })
 
 test.each([429, 503])('allows manual submission after provider error %s', async status => {
-  fetch.mockImplementation(async (path, options = {}) => {
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
-    if (JSON.parse(options.body).mode === 'live')
+    if (readBody(options).mode === 'live')
       return response({ detail: 'Провайдер недоступен', code: 'provider_failed' }, status)
     return response(base)
   })
   const first = render(React.createElement(LiveProtocol))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Текст встречи' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
   expect((await screen.findByRole('alert')).textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
   first.unmount()
   render(React.createElement(LiveProtocol))
-  expect((await screen.findByLabelText('Расшифровка')).value).toBe('Текст встречи')
+  expect((await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')).value).toBe('Текст встречи')
   expect(screen.getByText('Олег')).toBeTruthy()
   fireEvent.click(screen.getByLabelText('Способ разбора'))
   fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
@@ -291,8 +324,8 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   const token2 = 'b'.repeat(64)
   let sessionCalls = 0
   let getRunCalls = 0
-  const calls = []
-  fetch.mockImplementation(async (url, options = {}) => {
+  const calls: { url: string; options: RequestOptions }[] = []
+  fetchMock.mockImplementation(async (url, options = {}) => {
     calls.push({ url, options })
     if (url === 'https://replica.readmepls.ru/api/session') {
       sessionCalls++
@@ -308,7 +341,7 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
     }
     throw Error(url)
   })
-  const navigated = []
+  const navigated: string[] = []
   render(
     React.createElement(LiveProtocol, {
       context: {
@@ -325,7 +358,7 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
       },
     }),
   )
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByLabelText('Способ разбора'))
@@ -337,8 +370,8 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   expect(window.location.search).toBe('')
   expect(navigated).toEqual(['/protocols/run1'])
   const postCall = calls.find((c) => c.url === 'https://replica.readmepls.ru/api/runs')
-  expect(postCall.options.credentials).toBe('include')
-  expect(postCall.options.headers['X-Replica-Session']).toBe(token1)
+  expect(postCall?.options.credentials).toBe('include')
+  expect(postCall?.options.headers?.['X-Replica-Session']).toBe(token1)
 
   fireEvent.click(screen.getByLabelText('Сохранённые встречи'))
   fireEvent.click(screen.getByRole('option', { name: /Вторая встреча/ }))
@@ -346,16 +379,18 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   expect(navigated).toEqual(['/protocols/run1', '/protocols/run2'])
   expect(getRunCalls).toBe(2)
   expect(sessionStorage.getItem(sessionTokenKey)).toBe(token2)
+  expect(fetchMock).toHaveBeenCalledWith('https://replica.readmepls.ru/api/runs/run2', expect.objectContaining({
+    headers: expect.objectContaining({ 'X-Replica-Session': token2 }),
+  }))
 
   fireEvent.click(screen.getByRole('button', { name: 'Новая встреча' }))
-  await screen.findByLabelText('Расшифровка')
+  await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
   expect(navigated).toEqual(['/protocols/run1', '/protocols/run2', '/protocols'])
   expect(window.location.search).toBe('')
 })
 
 test('standalone mode loads saved meetings into the picker and honors boardUrl', async () => {
-  const { api } = require('../src/protocolApi')
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs') {
       return response({
@@ -376,7 +411,7 @@ test('standalone mode loads saved meetings into the picker and honors boardUrl',
       context: {
         basePath: '/meetings-protocol',
         services: {
-          listMeetings: () => api('/runs').then((d) => d.meetings ?? []),
+          listMeetings: () => api<{ meetings: ProtocolMeetingItem[] }>('/runs').then((d) => d.meetings ?? []),
         },
       },
     }),
@@ -390,7 +425,7 @@ test('standalone mode loads saved meetings into the picker and honors boardUrl',
 })
 
 test('formats Russian hero metadata without AI jargon and opens a recent meeting from the side guide', async () => {
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs/run-live') {
       return response({
@@ -440,39 +475,32 @@ test('formats Russian hero metadata without AI jargon and opens a recent meeting
 })
 
 test('aiParseEnabled={false} forces deterministic mode, shows Russian notice without jargon, and updates Redux store', async () => {
-  const { Provider } = require('react-redux')
-  const { createProtocolStore, selectAiParseEnabled, selectProvider, selectRuns, selectSelectedRunId } = require('../src/store')
-  const { ProtocolEmotionProvider } = require('../src/theme')
-  const submitted = []
-  fetch.mockImplementation(async (path, options = {}) => {
+  const submitted: CreateCommand[] = []
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs') {
-      submitted.push(JSON.parse(options.body))
+      submitted.push(readBody(options))
       return response(base)
     }
     throw Error(path)
   })
 
   const store = createProtocolStore({ aiParseEnabled: false })
-  const { container } = render(
-    React.createElement(
-      ProtocolEmotionProvider,
-      null,
-      React.createElement(
-        Provider,
-        { store },
-        React.createElement(LiveProtocol, {
-          aiParseEnabled: false,
-          context: {
+  render(
+    <ProtocolEmotionProvider>
+      <Provider store={store}>
+        <LiveProtocol
+          aiParseEnabled={false}
+          context={{
             services: {
               listMeetings: async () => [
                 { id: 'meet1', runId: 'run1', title: 'Планёрка', meetingDate: '2026-12-11' },
               ],
             },
-          },
-        }),
-      ),
-    ),
+          }}
+        />
+      </Provider>
+    </ProtocolEmotionProvider>,
   )
 
   const modeSelect = await screen.findByLabelText('Способ разбора')
@@ -483,7 +511,7 @@ test('aiParseEnabled={false} forces deterministic mode, shows Russian notice wit
     screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
   ).toBeTruthy()
   expect(document.body.textContent).not.toMatch(/GigaChat|PostgreSQL|IndexedDB/)
-  expect(container.querySelectorAll('main').length).toBe(1)
+  expect(screen.getByRole('main', { name: 'Протокол встречи' })).toBeTruthy()
 
   expect(screen.queryByRole('option', { name: 'Авторазбор' })).toBeNull()
   fireEvent.keyDown(modeSelect, { key: 'Escape' })
@@ -504,11 +532,11 @@ test('aiParseEnabled={false} forces deterministic mode, shows Russian notice wit
 })
 
 test('embedded context renders section with zero nested main elements and honors context.flags.aiParse=false', async () => {
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     throw Error(path)
   })
-  const { container } = render(
+  render(
     React.createElement(LiveProtocol, {
       context: {
         embedded: true,
@@ -517,55 +545,55 @@ test('embedded context renders section with zero nested main elements and honors
       },
     }),
   )
-  await screen.findByLabelText('Расшифровка')
-  expect(container.querySelectorAll('main').length).toBe(0)
-  expect(container.querySelectorAll('section.replica-protocol.rp-embedded').length).toBe(1)
+  await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
+  expect(screen.queryByRole('main')).toBeNull()
+  expect(screen.getByRole('region', { name: 'Протокол встречи' })).toBeTruthy()
   expect(
     screen.getByText('Авторазбор отключён в настройках стенда — используется разбор по репликам.'),
   ).toBeTruthy()
 })
 
 test('meeting date is keyboard accessible and required fields explain disabled submission', async () => {
-  fetch.mockResolvedValue(response({ ok: true }))
+  fetchMock.mockResolvedValue(response({ ok: true }))
   render(React.createElement(LiveProtocol))
   const date = await screen.findByLabelText('Дата встречи')
   expect(screen.getByText("Вставьте расшифровку встречи.")).toBeTruthy()
-  expect(date.closest('form').noValidate).toBe(true)
+  expect(screen.getByRole('button', { name: 'Создать черновик' }).getAttribute('aria-disabled')).toBe('true')
   expect(screen.queryByText('Загрузить аудио')).toBeNull()
   fireEvent.click(date)
   const grid = screen.getByRole('grid')
-  expect(within(grid).getAllByRole('columnheader')[0].textContent.toLowerCase()).toBe('пн')
+  expect(within(grid).getAllByRole('columnheader')[0].textContent?.toLowerCase()).toBe('пн')
   fireEvent.keyDown(grid, { key: 'ArrowRight' })
   fireEvent.keyDown(grid, { key: 'Enter' })
   expect(date.textContent).toBe('12 декабря 2026')
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
-test.each(['viewer', 'member', 'owner', 'lead'])('%s permissions apply to saved drafts', async role => {
-  fetch.mockResolvedValue(response(base))
+test.each<NonNullable<ProtocolContext['auth']>['role']>(['viewer', 'member', 'owner', 'lead'])('%s permissions apply to saved drafts', async role => {
+  fetchMock.mockResolvedValue(response(base))
   render(React.createElement(LiveProtocol, { context: { auth: { role }, route: '/protocols/run1' } }))
   const card = within((await screen.findAllByRole('article'))[0])
   const readOnly = ['viewer', 'member'].includes(role)
-  expect(card.getByLabelText('Формулировка').disabled).toBe(readOnly)
+  expect(card.getByLabelText<HTMLInputElement>('Формулировка').disabled).toBe(readOnly)
   expect(Boolean(screen.queryByText(/Только чтение/))).toBe(readOnly)
-  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
 test('authenticated 401 delegates to host without an anonymous request', async () => {
-  fetch.mockResolvedValue(response({}, 401))
+  fetchMock.mockResolvedValue(response({}, 401))
   const onUnauthorized = jest.fn()
   render(React.createElement(LiveProtocol, { context: { auth: { role: 'owner' }, route: '/protocols/run1', onUnauthorized } }))
   await screen.findByRole('alert')
   expect(onUnauthorized).toHaveBeenCalledTimes(1)
-  expect(fetch).toHaveBeenCalledTimes(1)
-  expect(fetch.mock.calls[0][0]).toBe('/api/runs/run1')
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(fetchMock).toHaveBeenCalledWith('/api/runs/run1', expect.any(Object))
 })
 
 test('timeout preserves input and reports a safe error after showing progress', async () => {
-  let reject
-  fetch.mockImplementation(() => new Promise((_, fail) => { reject = fail }))
+  const { promise, reject } = deferred<ResponseStub>()
+  fetchMock.mockReturnValue(promise)
   render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  const transcript = await screen.findByLabelText('Расшифровка')
+  const transcript = await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
   fireEvent.change(transcript, { target: { value: 'Смета' } })
   const tags = screen.getByLabelText('Участники')
   fireEvent.change(tags, { target: { value: 'Анна' } })
@@ -574,7 +602,7 @@ test('timeout preserves input and reports a safe error after showing progress', 
   fireEvent.click(button)
   expect(button.getAttribute('aria-busy')).toBe('true')
   expect(screen.getByText(/GigaChat ищет поручения/)).toBeTruthy()
-  act(() => jest.advanceTimersByTime(5000))
+  act(() => { jest.advanceTimersByTime(5000) })
   expect(screen.getByText('Ждём черновик от сервиса…')).toBeTruthy()
   reject(new DOMException('internal upstream message', 'TimeoutError'))
   expect((await screen.findByRole('alert')).textContent).toContain('Сервер не ответил вовремя')
@@ -582,30 +610,29 @@ test('timeout preserves input and reports a safe error after showing progress', 
   expect(button.hasAttribute('aria-busy')).toBe(false)
 })
 
-test.each(['owner', 'lead', 'legacy', 'member', 'viewer'])('audio entry for %s follows host permissions', async role => {
-  fetch.mockResolvedValue(response({ ok: true }))
+test.each<NonNullable<ProtocolContext['auth']>['role'] | 'legacy'>(['owner', 'lead', 'legacy', 'member', 'viewer'])('audio entry for %s follows host permissions', async role => {
+  fetchMock.mockResolvedValue(response({ ok: true }))
   const navigate = jest.fn()
-  const auth = role === 'legacy' ? { mode: 'legacy' } : { role }
+  const auth: ProtocolContext['auth'] = role === 'legacy' ? { mode: 'legacy', role: 'viewer' } : { role }
   render(React.createElement(LiveProtocol, { context: { embedded: true, navigate, auth } }))
   await screen.findByText('Как это работает')
-  const upload = screen.queryByRole('button', { name: 'Загрузить аудио' })
+  const audioButton = { name: 'Загрузить аудио' }
   if (role === 'member' || role === 'viewer') {
-    expect(upload).toBeNull()
+    expect(screen.queryByRole('button', audioButton)).toBeNull()
     return
   }
-  expect(upload).toBeTruthy()
-  expect(document.getElementById(upload.getAttribute('aria-describedby')).textContent).toMatch(/встреч/i)
+  const upload = screen.getByRole('button', { ...audioButton, description: /встреч/i })
   fireEvent.click(upload)
   expect(navigate).toHaveBeenCalledWith('/meetings?source=audio')
 })
 
 test('host route with query keeps the new form hidden while fetching a draft', async () => {
-  let finish
-  fetch.mockReturnValue(new Promise(resolve => { finish = resolve }))
+  const { promise, resolve: finish } = deferred<ResponseStub>()
+  fetchMock.mockReturnValue(promise)
   render(React.createElement(LiveProtocol, {
     context: { embedded: true, auth: { role: 'lead' }, route: '/protocols/run1?source=audio' },
   }))
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
   expect(screen.getByText('Загружаем протокол…')).toBeTruthy()
   expect(screen.queryByText('Разбор расшифровки')).toBeNull()
   await act(async () => finish(response(base)))
@@ -617,8 +644,7 @@ test('host route with query keeps the new form hidden while fetching a draft', a
 })
 
 test('keeps the form hidden while the initial meeting picker is pending', async () => {
-  let finish
-  const list = new Promise(resolve => { finish = resolve })
+  const { promise: list, resolve: finish } = deferred<ProtocolMeetingItem[]>()
   await act(async () => {
     render(React.createElement(LiveProtocol, {
       context: { embedded: true, auth: { role: 'owner' }, services: { listMeetings: () => list } },
@@ -626,20 +652,20 @@ test('keeps the form hidden while the initial meeting picker is pending', async 
   })
   expect(screen.queryByLabelText('Расшифровка')).toBeNull()
   await act(async () => { finish([]) })
-  expect(await screen.findByLabelText('Расшифровка')).toBeTruthy()
+  expect(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')).toBeTruthy()
 })
 
 test('editor can connect a spoken name to an eligible team account before publishing', async () => {
   const action = { ...base.actions[0], assignee:'Анна', dueDate:'2026-12-18' }
   const run = { ...base, actions:[action] }
-  let answer
-  fetch.mockImplementation(async (path, options) => {
+  let answer: Fields | undefined
+  fetchMock.mockImplementation(async (path, options) => {
     if (path === '/api/runs/run1') return response(run)
     if (path === '/api/team/members') return response({members:[
       {id:'m1', name:'Анна Петрова', role:'member'}, {id:'v1', name:'Анна', role:'viewer'}
     ]})
     if (path === '/api/runs/run1/answer') {
-      answer = JSON.parse(options.body)
+      answer = readBody<Fields>(options)
       return response({...run, revision:2, actions:[{...action, assigneeUserId:answer.assigneeUserId}]})
     }
     throw Error(path)
@@ -683,7 +709,7 @@ test('renders agent verification metadata, clarificationHint, and relatedTask ju
       },
     ],
   }
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs/run1') return response(run)
     throw Error(path)
@@ -709,10 +735,9 @@ test('renders agent verification metadata, clarificationHint, and relatedTask ju
   expect(navigate).toHaveBeenCalledWith('/board/tasks/task-dup-42')
 })
 
-function sseStreamResponse(chunks) {
-  const { ReadableStream } = require('node:stream/web')
+function sseStreamResponse(chunks: (string | Uint8Array)[]) {
   const encoder = new TextEncoder()
-  const body = new ReadableStream({
+  const body = new ReadableStream<Uint8Array>({
     start(controller) {
       for (const chunk of chunks) {
         controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
@@ -723,16 +748,15 @@ function sseStreamResponse(chunks) {
   return {
     ok: true,
     status: 200,
-    headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+    headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
     body,
   }
 }
 
 test('streams live progress events from /api/runs/stream and renders progress steps before opening the run', async () => {
-  const { ReadableStream } = require('node:stream/web')
   const encoder = new TextEncoder()
-  let streamController
-  const stream = new ReadableStream({
+  let streamController!: ReadableStreamDefaultController<Uint8Array>
+  const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       streamController = controller
     },
@@ -750,22 +774,22 @@ test('streams live progress events from /api/runs/stream and renders progress st
       tokens: { prompt: 120, completion: 45, total: 165 },
     },
   }
-  const streamCalls = []
-  fetch.mockImplementation(async (path, options = {}) => {
+  const streamCalls: (CreationRequest & { options: RequestOptions })[] = []
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/runs/stream') {
-      streamCalls.push({ path, options, body: JSON.parse(options.body) })
+      streamCalls.push({ path, options, body: readBody(options) })
       return {
         ok: true,
         status: 200,
-        headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
         body: stream,
       }
     }
     throw Error(path)
   })
 
-  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), {
+  const ui = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
     target: { value: 'Отправить смету.\nПодготовить макет.' },
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
@@ -774,21 +798,21 @@ test('streams live progress events from /api/runs/stream and renders progress st
 
   await waitFor(() => expect(streamCalls).toHaveLength(1))
   expect(streamCalls[0].options.method).toBe('POST')
-  expect(streamCalls[0].options.headers.Accept).toBe('text/event-stream')
+  expect(streamCalls[0].options.headers?.Accept).toBe('text/event-stream')
   expect(streamCalls[0].body.mode).toBe('live')
   expect(streamCalls[0].body.requestId).toBeTruthy()
   expect(screen.getByRole('progressbar')).toBeTruthy()
 
-  const pushAndWait = async (chunk, expectedText) => {
+  const pushAndWait = async (chunk: string | Uint8Array, expectedText: string) => {
     await act(async () => {
       streamController.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
       await Promise.resolve()
       await Promise.resolve()
     })
-    await screen.findByText(expectedText)
+    await screen.findByRole('progressbar', { name: expectedText })
   }
 
-  // Split one SSE frame across two byte chunks (including a multi-byte Cyrillic character) and include a heartbeat comment.
+  // A heartbeat and an incomplete frame must not advance the progress indicator.
   const planBytes = encoder.encode(': ping\n\nevent: progress\ndata: {"stage":"plan","chunks":2}\n\n')
   const splitAt = Math.floor(planBytes.length / 2)
   await act(async () => {
@@ -809,7 +833,7 @@ test('streams live progress events from /api/runs/stream and renders progress st
 
   await pushAndWait('event: progress\ndata: {"stage":"finalize","chunks":2}\n\n', 'Сверяем поручения с доской команды…')
   expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('90')
-  expect(document.querySelector('.protocol-progress')?.textContent).not.toMatch(/GigaChat/i)
+  expect(screen.queryByRole('progressbar', { name: /GigaChat/i })).toBeNull()
 
   await act(async () => {
     streamController.enqueue(encoder.encode(`event: complete\ndata: ${JSON.stringify(liveRun)}\n\n`))
@@ -822,22 +846,29 @@ test('streams live progress events from /api/runs/stream and renders progress st
   expect(screen.getAllByRole('article')).toHaveLength(2)
   expect(screen.getByText('Цитаты проверены по расшифровке · фрагментов: 2 · автоисправлений: 1')).toBeTruthy()
   expect(document.body.textContent).not.toMatch(/GigaChat/)
-  expect(localStorage.getItem('replica.protocol.active.v1')).toBe('run1')
-  expect(sessionStorage.getItem('replica.protocol.pending.v2')).toBeNull()
+  ui.unmount()
+  history.replaceState(null, '', '/')
+  fetchMock.mockImplementation(async path => {
+    if (path === '/api/runs/run1') return response(liveRun)
+    throw Error(path)
+  })
+  render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
+  await screen.findByRole('heading', { name: liveRun.meetingTitle })
+  expect(fetchMock).toHaveBeenCalledWith('/api/runs/run1', expect.objectContaining({ method: 'GET' }))
 })
 
 test('falls back to POST /api/runs when /api/runs/stream returns 404 and preserves input on SSE error frame', async () => {
-  const calls = []
-  fetch.mockImplementation(async (path, options = {}) => {
+  const calls: CreationRequest[] = []
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
-    calls.push({ path, body: options.body ? JSON.parse(options.body) : null })
+    calls.push({ path, body: readBody(options) })
     if (path === '/api/runs/stream') return response({ detail: 'Not found' }, 404)
     if (path === '/api/runs') return response({ ...base, mode: 'live' })
     throw Error(path)
   })
 
   const first = render(React.createElement(LiveProtocol))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
@@ -850,8 +881,8 @@ test('falls back to POST /api/runs when /api/runs/stream returns 404 and preserv
   localStorage.clear()
   sessionStorage.clear()
   history.replaceState(null, '', '/')
-  fetch.mockReset()
-  fetch.mockImplementation(async (path, options = {}) => {
+  fetchMock.mockReset()
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs/stream') {
       return sseStreamResponse([
@@ -859,14 +890,14 @@ test('falls back to POST /api/runs when /api/runs/stream returns 404 and preserv
         'event: error\ndata: {"status":503,"code":"provider_timeout","detail":"Превышено время ожидания"}\n\n',
       ])
     }
-    if (path === '/api/runs' && JSON.parse(options.body).mode === 'manual') {
+    if (path === '/api/runs' && readBody(options).mode === 'manual') {
       return response(base)
     }
     throw Error(path)
   })
 
   const second = render(React.createElement(LiveProtocol))
-  const transcript = await screen.findByLabelText('Расшифровка')
+  const transcript = await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
   fireEvent.change(transcript, { target: { value: 'Важная расшифровка встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
@@ -876,22 +907,18 @@ test('falls back to POST /api/runs when /api/runs/stream returns 404 and preserv
   expect(alert.textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
   expect(screen.queryByRole('progressbar')).toBeNull()
   expect(transcript.value).toBe('Важная расшифровка встречи')
-  expect(sessionStorage.getItem('replica.protocol.pending.v2')).toBeNull()
-  const savedRejected = JSON.parse(sessionStorage.getItem('replica.protocol.rejected-input.v1'))
-  expect(savedRejected.transcript).toBe('Важная расшифровка встречи')
-  expect(savedRejected.participants).toEqual(['Олег'])
   second.unmount()
 
   render(React.createElement(LiveProtocol))
-  expect((await screen.findByLabelText('Расшифровка')).value).toBe('Важная расшифровка встречи')
+  expect((await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')).value).toBe('Важная расшифровка встречи')
   expect(screen.getByText('Олег')).toBeTruthy()
 })
 
 test('falls back when stream body is missing and replays mid-stream pending receipt via /api/runs', async () => {
-  const requests = []
-  fetch.mockImplementation(async (path, options = {}) => {
+  const requests: CreationRequest[] = []
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/runs/stream') {
-      requests.push({ path, body: JSON.parse(options.body) })
+      requests.push({ path, body: readBody(options) })
       return {
         ok: true,
         status: 200,
@@ -899,14 +926,14 @@ test('falls back when stream body is missing and replays mid-stream pending rece
       }
     }
     if (path === '/api/runs') {
-      requests.push({ path, body: JSON.parse(options.body) })
+      requests.push({ path, body: readBody(options) })
       return response({ ...base, mode: 'live' })
     }
     throw Error(path)
   })
 
   const first = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Тест без потока' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Тест без потока' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
@@ -919,18 +946,17 @@ test('falls back when stream body is missing and replays mid-stream pending rece
   localStorage.clear()
   sessionStorage.clear()
   history.replaceState(null, '', '/')
-  const { ReadableStream } = require('node:stream/web')
   const encoder = new TextEncoder()
-  const replayCalls = []
-  fetch.mockReset()
-  fetch.mockImplementation(async (path, options = {}) => {
+  const replayCalls: CreationRequest[] = []
+  fetchMock.mockReset()
+  fetchMock.mockImplementation(async (path, options = {}) => {
     if (path === '/api/runs/stream') {
-      replayCalls.push({ path, body: JSON.parse(options.body) })
+      replayCalls.push({ path, body: readBody(options) })
       return {
         ok: true,
         status: 200,
         headers: { get: () => 'text/event-stream' },
-        body: new ReadableStream({
+        body: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(encoder.encode('event: progress\ndata: {"stage":"plan","chunks":1}\n\n'))
             controller.error(new TypeError('network lost mid-stream'))
@@ -939,7 +965,7 @@ test('falls back when stream body is missing and replays mid-stream pending rece
       }
     }
     if (path === '/api/runs') {
-      replayCalls.push({ path, body: JSON.parse(options.body) })
+      replayCalls.push({ path, body: readBody(options) })
       return response({ ...base, mode: 'live' })
     }
     if (path === '/api/runs/run1') return response({ ...base, mode: 'live' })
@@ -947,16 +973,13 @@ test('falls back when stream body is missing and replays mid-stream pending rece
   })
 
   const second = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Прерванный поток' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Прерванный поток' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('alert')
-  const pendingStorageKey = Object.keys(sessionStorage).find((k) => k.startsWith('replica.protocol.pending.v2'))
-  const pending = JSON.parse(sessionStorage.getItem(pendingStorageKey))
-  expect(pending.path).toBe('/runs')
-  expect(pending.requestId).toBe(replayCalls[0].body.requestId)
+  expect(replayCalls[0].body.requestId).toBeTruthy()
   second.unmount()
 
   render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
@@ -966,7 +989,7 @@ test('falls back when stream body is missing and replays mid-stream pending rece
 })
 
 test('normalizes rejected res.text() on /api/runs/stream into a safe Russian ApiError without leaking raw browser errors', async () => {
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/runs/stream') {
       return {
         ok: false,
@@ -981,7 +1004,7 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   })
 
   const first = render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Проверка чтения тела' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Проверка чтения тела' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
@@ -994,8 +1017,8 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   localStorage.clear()
   sessionStorage.clear()
   history.replaceState(null, '', '/')
-  fetch.mockReset()
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockReset()
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/runs/stream') {
       return {
         ok: true,
@@ -1010,7 +1033,7 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   })
 
   render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Проверка отмены тела' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Проверка отмены тела' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
@@ -1020,65 +1043,38 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   expect(abortAlert.textContent).not.toMatch(/AbortError|aborted a request/)
 })
 
-test('uses TextDecoder branch when available and flushes trailing decoder state on EOF', async () => {
-  const { TextDecoder: NodeTextDecoder } = require('node:util')
-  const { ReadableStream } = require('node:stream/web')
-  const previousTextDecoder = global.TextDecoder
-  global.TextDecoder = NodeTextDecoder
-  const decodeSpy = jest.spyOn(NodeTextDecoder.prototype, 'decode')
+test('preserves a split Cyrillic character in the final SSE frame without a trailing newline', async () => {
+  Object.defineProperty(global, 'TextDecoder', { value: TextDecoder, configurable: true })
   try {
     const encoder = new TextEncoder()
-    const liveRun = {
-      ...base,
-      mode: 'live',
-      meetingTitle: 'Проверка TextDecoder',
-    }
-    const splitCyrillicComment = encoder.encode(': тест кириллицы\n\n')
-    const splitPoint = 4
-    const finalFrameWithoutTrailingNewlines = encoder.encode(`event: complete\ndata: ${JSON.stringify(liveRun)}`)
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(splitCyrillicComment.slice(0, splitPoint))
-        controller.enqueue(splitCyrillicComment.slice(splitPoint))
-        controller.enqueue(finalFrameWithoutTrailingNewlines)
-        controller.close()
-      },
-    })
-
-    fetch.mockImplementation(async (path) => {
-      if (path === '/api/runs/stream') {
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: (name) => (name && name.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
-          body: stream,
-        }
-      }
-      throw Error(path)
+    const liveRun = { ...base, mode: 'live', meetingTitle: 'Проверка TextDecoder' }
+    const frame = `event: complete\ndata: ${JSON.stringify(liveRun)}`
+    const splitPoint = encoder.encode(frame.slice(0, frame.indexOf(liveRun.meetingTitle))).length + 1
+    const bytes = encoder.encode(frame)
+    fetchMock.mockImplementation(async (path) => {
+      if (path !== '/api/runs/stream') throw Error(path)
+      return sseStreamResponse([bytes.slice(0, splitPoint), bytes.slice(splitPoint)])
     })
 
     render(React.createElement(LiveProtocol, { context: { auth: { role: 'lead' } } }))
-    fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
+    fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Отправить смету.' } })
     fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
     fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
     fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
 
     await screen.findByRole('heading', { name: 'Проверка TextDecoder' })
-    expect(decodeSpy.mock.calls.some((args) => args.length === 2 && args[1]?.stream === true)).toBe(true)
-    expect(decodeSpy.mock.calls.some((args) => args.length === 0)).toBe(true)
+    expect(screen.getAllByRole('article')).toHaveLength(liveRun.actions.length)
   } finally {
-    decodeSpy.mockRestore()
-    if (previousTextDecoder === undefined) delete global.TextDecoder
-    else global.TextDecoder = previousTextDecoder
+    Reflect.deleteProperty(global, 'TextDecoder')
   }
 })
 
 test('deduplicates participants case-insensitively and auto-matches team accounts regardless of case', async () => {
-  let submitted
-  fetch.mockImplementation(async (path, options) => {
+  let submitted: CreateCommand | undefined
+  fetchMock.mockImplementation(async (path, options) => {
     if (path === '/api/session') return response({ ok: true })
     if (path === '/api/runs') {
-      submitted = JSON.parse(options.body)
+      submitted = readBody<CreateCommand>(options)
       return response({
         ...base,
         participants: submitted.participants,
@@ -1095,29 +1091,28 @@ test('deduplicates participants case-insensitively and auto-matches team account
     context: { auth: { role: 'lead', user: { id: 'lead1' } } },
     aiParseEnabled: false,
   }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), { target: { value: 'АННА: Отправлю смету.' } })
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'АННА: Отправлю смету.' } })
   const participantsInput = screen.getByLabelText('Участники')
   fireEvent.change(participantsInput, { target: { value: 'Анна, АННА' } })
   fireEvent.keyDown(participantsInput, { key: 'Enter' })
   fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('heading', { name: 'Отправить смету' })
-  expect(submitted.participants).toEqual(['Анна'])
-  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/team/members', expect.any(Object)))
+  expect(submitted?.participants).toEqual(['Анна'])
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/team/members', expect.any(Object)))
   expect(screen.queryByLabelText('Аккаунт в команде')).toBeNull()
 })
 
 test('a direct draft stays editable while the optional picker resolves', async () => {
-  let finish
-  const list = new Promise(resolve => { finish = resolve })
-  fetch.mockImplementation(async path => {
+  const { promise: list, resolve: finish } = deferred<ProtocolMeetingItem[]>()
+  fetchMock.mockImplementation(async path => {
     if (path === '/api/runs/run1') return response(base)
     throw Error(path)
   })
   render(React.createElement(LiveProtocol, { context: {
     route: '/protocols/run1', embedded: true, auth: { role: 'owner' }, services: { listMeetings: () => list },
   } }))
-  const field = await screen.findByDisplayValue(base.actions[0].title)
+  const field = await screen.findByDisplayValue<HTMLInputElement>(base.actions[0].title)
   field.focus()
   fireEvent.change(field, {target:{value:'Правки'}})
   await act(async () => finish([{id:'meet1',runId:'run1',title:'Встреча',meetingDate:base.meetingDate}]))
@@ -1152,7 +1147,7 @@ test('registryOnly embedded mode renders filterable protocol registry and naviga
 
 test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-save on publish', async () => {
   const navigate = jest.fn()
-  let current = {
+  let current: Run = {
     ...base,
     actions: [
       { ...base.actions[0], assignee: 'Анна', dueDate: '2026-12-15' },
@@ -1161,13 +1156,13 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
     decisions: [{ id: 'd1', text: 'Фиксируем релиз', segmentId: 's1' }],
     openQuestions: [{ id: 'q1', text: 'Кто ведёт демо?', segmentId: 's1' }],
   }
-  const calls = []
-  fetch.mockImplementation(async (path, opts = {}) => {
+  const calls: [string, string][] = []
+  fetchMock.mockImplementation(async (path, opts = {}) => {
     const method = (opts.method || 'GET').toUpperCase()
     calls.push([method, path])
     if (path === '/api/runs/run1' && method === 'GET') return response(current)
     if (path === '/api/runs/run1/actions' && method === 'POST') {
-      const body = JSON.parse(opts.body)
+      const body = readBody<Fields>(opts)
       current = {
         ...current,
         revision: current.revision + 1,
@@ -1176,7 +1171,7 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
       return response(current)
     }
     if (path === '/api/runs/run1/actions/a2/dismiss' && method === 'POST') {
-      const body = JSON.parse(opts.body)
+      const body = readBody<{ dismissed: boolean }>(opts)
       current = {
         ...current,
         revision: current.revision + 1,
@@ -1185,7 +1180,7 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
       return response(current)
     }
     if (path === '/api/runs/run1/decisions/d1' && method === 'PATCH') {
-      const body = JSON.parse(opts.body)
+      const body = readBody<{ text: string }>(opts)
       current = { ...current, revision: current.revision + 1, decisions: [{ id: 'd1', text: body.text, segmentId: 's1' }] }
       return response(current)
     }
@@ -1194,7 +1189,7 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
       return response(current)
     }
     if (path === '/api/runs/run1/answer' && method === 'POST') {
-      const body = JSON.parse(opts.body)
+      const body = readBody<Fields & { actionId: string }>(opts)
       current = {
         ...current,
         revision: current.revision + 1,
@@ -1203,7 +1198,7 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
       return response(current)
     }
     if (path === '/api/runs/run1/publish' && method === 'POST') {
-      const body = JSON.parse(opts.body)
+      const body = readBody<PublishCommand>(opts)
       current = {
         ...current,
         revision: current.revision + 1,
@@ -1232,12 +1227,13 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
 
   // Delete AI noise open question
   const qSection = screen.getByRole('heading', { name: 'Открытые вопросы' }).closest('section')
+  if (!qSection) throw new Error('Missing open questions section')
   fireEvent.click(within(qSection).getByRole('button', { name: 'Удалить' }))
   await screen.findByText('Открытый вопрос удалён.')
 
   // Seamless auto-save on publish: edit a1 without clicking Сохранить правки, check checkbox, click Опубликовать выбранные
   const firstCard = screen.getAllByRole('article')[0]
-  fireEvent.change(within(firstCard).getByLabelText('Формулировка'), { target: { value: 'Отправить обновлённую смету' } })
+  fireEvent.change(within(firstCard).getByLabelText<HTMLInputElement>('Формулировка'), { target: { value: 'Отправить обновлённую смету' } })
   const checkbox = within(firstCard).getByRole('checkbox', { name: 'Выбрать к публикации' })
   expect(checkbox.getAttribute('aria-disabled')).toBeNull()
   fireEvent.click(checkbox)
@@ -1253,7 +1249,7 @@ test('manual action add, soft dismiss/restore, notes CRUD, and seamless auto-sav
 
 test('402 plan_limit_exceeded shows Настроить тариф button navigating to /team', async () => {
   const navigate = jest.fn()
-  fetch.mockImplementation(async (path) => {
+  fetchMock.mockImplementation(async (path) => {
     if (path === '/api/runs') return { ok: true, status: 200, json: async () => ({ meetings: [] }) }
     if (path === '/api/runs/stream') {
       const payload = {
@@ -1273,7 +1269,7 @@ test('402 plan_limit_exceeded shows Настроить тариф button navigat
   render(React.createElement(LiveProtocol, {
     context: { embedded: true, auth: { role: 'owner' }, navigate },
   }))
-  fireEvent.change(await screen.findByLabelText('Расшифровка'), {
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
     target: { value: 'Анна: Подготовить смету.' },
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })

@@ -1,4 +1,4 @@
-const {
+import {
   clearFeedback,
   createProtocolStore,
   selectAiParseEnabled,
@@ -16,7 +16,7 @@ const {
   setProvider,
   setRuns,
   setSelectedRunId,
-} = require('../src/store')
+} from '../src/store'
 
 describe('protocolSlice reducer and selectors', () => {
   test('initializes defaults and updates runs, selection, busy, error, and notice', () => {

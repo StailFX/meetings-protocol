@@ -1,11 +1,11 @@
 /** @jest-environment jsdom */
-const {
+import {
   BROJS_VIRTUAL_MODULE_URL,
   loadBrojsRuntime,
   resolveBooleanFeature,
   resolveSafeApiBaseUrl,
   resolveSafeBoardHref,
-} = require('../src/brojsRuntime')
+} from '../src/brojsRuntime'
 
 describe('resolveBooleanFeature', () => {
   test('honors query param overrides over raw BroJS values', () => {
@@ -84,13 +84,13 @@ describe('resolveSafeBoardHref & loadBrojsRuntime', () => {
   })
 
   test('reads config, feature flag, and navigation from BroJS virtual module with fallbacks', async () => {
-    const importMock = jest.fn(async (url) => {
+    const importMock = jest.fn(async (url: string) => {
       expect(url).toBe(BROJS_VIRTUAL_MODULE_URL)
       return {
-        getConfigValue: (key) => (key === 'meetings-intake.api' ? 'https://replica.readmepls.ru/api/' : undefined),
-        getFeatureValue: (app, key) =>
+        getConfigValue: (key: string) => (key === 'meetings-intake.api' ? 'https://replica.readmepls.ru/api/' : undefined),
+        getFeatureValue: (app: string, key: string) =>
           app === 'meetings-protocol' && key === 'aiParse' ? { on: true, value: 'false' } : undefined,
-        getNavigationValue: (key) => (key === 'meetings-board.main' ? '/meetings-board' : undefined),
+        getNavigationValue: (key: string) => (key === 'meetings-board.main' ? '/meetings-board' : undefined),
       }
     })
 
@@ -132,7 +132,7 @@ describe('resolveSafeBoardHref & loadBrojsRuntime', () => {
       location: { hostname: 'ift-1.brojs.ru', search: '' },
       system: {
         import: async () => ({
-          getFeatures: (app) => (app === 'meetings-protocol' ? {} : undefined),
+          getFeatures: (app: string) => (app === 'meetings-protocol' ? {} : undefined),
           getFeatureValue: () => undefined,
         }),
       },
