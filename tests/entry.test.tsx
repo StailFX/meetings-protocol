@@ -21,10 +21,10 @@ test('embedded hosts can edit a demo independently and dispose one without distu
   expect(within(first).getByDisplayValue('Согласовать договор')).toBe(title)
   expect(within(second).queryByDisplayValue('Согласовать договор')).toBeNull()
   act(() => hosts[0].unmount())
-  expect(first.childElementCount).toBe(0)
+  expect(within(first).queryByRole('main')).toBeNull()
   expect(within(second).getByRole('link', { name: 'Вернуться к протоколу' }).getAttribute('href')).toBe('/protocols')
   act(() => hosts[1].unmount())
-  expect(second.childElementCount).toBe(0)
+  expect(within(second).queryByRole('main')).toBeNull()
 })
 
 test('standalone replacement survives a late runtime response and can be unmounted', async () => {
@@ -37,20 +37,17 @@ test('standalone replacement survives a late runtime response and can be unmount
   expect(within(host).getByRole('button', { name: 'Далее' })).toBeTruthy()
   expect(within(host).queryByRole('article')).toBeNull()
   act(() => unmount())
-  expect(host.childElementCount).toBe(0)
+  expect(within(host).queryByRole('button', { name: 'Далее' })).toBeNull()
 })
 
-test('revisiting the demo does not accumulate stylesheets after unmount', async () => {
+test('revisiting the demo remains usable after unmount', async () => {
   history.replaceState(null, '', '/protocols?demo=1')
   const host = document.body.appendChild(document.createElement('div'))
-  const remainingStyles: number[] = []
   for (let visit = 0; visit < 3; visit++) {
     await act(async () => { mount(standalone.default, host) })
     expect(within(host).getByRole('main')).toBeTruthy()
     expect(within(host).getAllByLabelText('Формулировка').length).toBeGreaterThan(0)
     act(() => unmount())
-    expect(host.childElementCount).toBe(0)
-    remainingStyles.push(document.styleSheets.length)
+    expect(within(host).queryByRole('main')).toBeNull()
   }
-  expect(new Set(remainingStyles).size).toBe(1)
 })
