@@ -5,8 +5,8 @@ import fixture from '../fixtures/protocol_edge_cases.json'
 import type { Page, Locator } from 'playwright-core'
 
 async function mockEditor(page: Page) {
-  const sample = fixture.cases.find(item => item.id === 'self-commitment')
-  const second = fixture.cases.find(item => item.id === 'deadline-belongs-to-deliverable')
+  const sample = fixture.cases.find(item => item.id === 'self-commitment')!
+  const second = fixture.cases.find(item => item.id === 'deadline-belongs-to-deliverable')!
   const segment = sample.segments[0]
   const secondSegment = { ...second.segments[0], id: 's2' }
   const assignee = 'Александра Константиновна Рождественская-Белозерская'
@@ -57,7 +57,7 @@ async function mockEditor(page: Page) {
       runState = {
         ...runState,
         revision: runState.revision + 1,
-        actions: runState.actions.map(action => action.id === body.actionId
+        actions: runState.actions.map((action: any) => action.id === body.actionId
           ? { ...action, title: body.title, assignee: body.assignee, dueDate: body.dueDate }
           : action),
       }
@@ -70,11 +70,11 @@ async function mockEditor(page: Page) {
       runState = {
         ...runState,
         revision: runState.revision + 1,
-        actions: runState.actions.map(action => publishedIds.has(action.id)
+        actions: runState.actions.map((action: any) => publishedIds.has(action.id)
           ? { ...action, taskId: 'task-' + action.id }
           : action),
       }
-      return route.fulfill({ json: { run: runState, taskIds: body.proposalIds.map(id => 'task-' + id) } })
+      return route.fulfill({ json: { run: runState, taskIds: body.proposalIds.map((id: string) => 'task-' + id) } })
     }
     return route.abort()
   })
