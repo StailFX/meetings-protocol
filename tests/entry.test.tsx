@@ -19,10 +19,11 @@ test('embedded hosts can edit a demo independently and dispose one without distu
   act(() => {
     hosts.push(protocol.mount(first, { embedded: true }), protocol.mount(second, { embedded: true }))
   })
-  const title = within(first).getAllByLabelText('Формулировка')[0]
+  const original = 'Отправить клиенту обновлённую смету'
+  const title = within(first).getByDisplayValue(original)
   fireEvent.change(title, { target: { value: 'Согласовать договор' } })
   expect(within(first).getByDisplayValue('Согласовать договор')).toBe(title)
-  expect(within(second).getAllByLabelText('Формулировка').length).toBeGreaterThan(0)
+  expect(within(second).getByDisplayValue(original)).toBeTruthy()
   expect(within(second).queryByDisplayValue('Согласовать договор')).toBeNull()
   act(() => hosts[0].unmount())
   expect(within(first).queryByDisplayValue('Согласовать договор')).toBeNull()

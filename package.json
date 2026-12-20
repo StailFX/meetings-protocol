@@ -12,7 +12,7 @@
     "test": "jest --runInBand --coverage",
     "build:prod": "vite build",
     "build": "npm run build:prod",
-    "test:e2e": "node tests/flow.e2e.cjs",
+    "test:e2e": "tsx tests/flow.e2e.cts",
     "guard:ui": "replica-ui-guard --app src",
     "pretest": "npm run guard:ui",
     "prebuild:prod": "npm run guard:ui",
