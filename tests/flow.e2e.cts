@@ -14,7 +14,7 @@ async function mockEditor(page: Page) {
   assert.equal(new URL(url).hostname, '127.0.0.1')
   const pageErrors: Error[] = []
   page.on('pageerror', err => pageErrors.push(err))
-  let runState: { actions: Array<{ id: string; taskId: string | null }> } | null = null
+  let runState: any = null
   let streamRequestId = null
   let runRequestId = null
   let savedPayload: any = null
@@ -108,7 +108,7 @@ async function mockEditor(page: Page) {
   }
   await checkCalendar('Дата встречи')
   await text.fill(segment.speaker + ': ' + segment.text)
-  await page.getByLabel('Участники').fill(segment.speaker)
+  await page.getByLabel('Участники').fill(segment.speaker!)
   await page.getByLabel('Участники').press('Enter')
   await page.getByRole('button', { name: 'Создать черновик' }).click()
   const firstCard = page.getByRole('article', { name: sample!.expected.actions[0].title, exact: true })
