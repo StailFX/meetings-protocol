@@ -10,47 +10,73 @@ beforeEach(() => {
 })
 afterEach(() => { jest.useRealTimers() })
 
-test('a fixture draft shows both actions, their evidence, the decision and the open question', () => {
+const estimate = 'Отправить клиенту обновлённую смету'
+const banners = 'Запросить у клиента исходники баннеров'
+
+function proposalCard(name: string) {
+  return within(screen.getByRole('article', { name }))
+}
+
+test('each proposal shows the corresponding source quote', () => {
   render(React.createElement(Screen))
-  const cards = screen.getAllByRole('article')
-  expect(cards).toHaveLength(2)
-  expect(within(cards[0]).getByLabelText('Исполнитель').textContent).toBe('Анна')
-  expect(within(cards[0]).getByLabelText('Срок').textContent).toBe('11 декабря 2026')
-  for (const [index, proposal] of sample.expectedAnalysis.proposedActions.entries()) {
+  expect(screen.getAllByRole('article')).toHaveLength(sample.expectedAnalysis.proposedActions.length)
+  for (const proposal of sample.expectedAnalysis.proposedActions) {
     const source = sample.segments.find(segment => segment.id === proposal.segmentId)
     if (!source) throw new Error(`Missing fixture segment ${proposal.segmentId}`)
-    expect(within(cards[index]).getByText(source.text)).toBeTruthy()
+    expect(proposalCard(proposal.title).getByText(source.text)).toBeTruthy()
   }
-  expect(screen.getByText(sample.expectedAnalysis.decisions[0].text)).toBeTruthy()
-  expect(screen.getByText(sample.expectedAnalysis.openQuestions[0].text)).toBeTruthy()
+})
+
+test('the draft includes decisions and open questions', () => {
+  render(React.createElement(Screen))
+  for (const item of [...sample.expectedAnalysis.decisions, ...sample.expectedAnalysis.openQuestions]) {
+    expect(screen.getByText(item.text)).toBeTruthy()
+  }
+})
+
+test('clearing a ready title requires clarification until a replacement is entered', () => {
+  render(React.createElement(Screen))
+  const card = proposalCard(estimate)
+  const title = card.getByLabelText('Формулировка')
+  expect(card.getByRole('status').textContent).toBe('Готово к проверке')
+  fireEvent.change(title, { target: { value: '  ' } })
+  expect(card.getByRole('heading').textContent).toBe('Поручение без названия')
+  expect(card.getByRole('status').textContent).toBe('Требует уточнения')
+  fireEvent.change(title, { target: { value: 'Отправить смету сегодня' } })
+  expect(card.getByRole('heading').textContent).toBe('Отправить смету сегодня')
+  expect(card.getByRole('status').textContent).toBe('Готово к проверке')
+  expect(proposalCard(banners).getByRole('status').textContent).toBe('Требует уточнения')
 })
 
 test('clarifying one proposal preserves its quote and leaves the other proposal intact', () => {
   render(React.createElement(Screen))
-  const [first, second] = screen.getAllByRole('article').map(el => within(el))
+  const first = proposalCard(estimate)
+  const second = proposalCard(banners)
+  const quote = second.getByText(/Ещё договорились запросить/).textContent!
   expect(second.getByLabelText('Исполнитель').textContent).toBe('Выбрать участника')
   expect(second.getByLabelText('Срок').textContent).toBe('Выберите дату')
   expect(second.getByText(sample.expectedAnalysis.clarifications[0].question)).toBeTruthy()
   fireEvent.click(second.getByLabelText('Исполнитель'))
   fireEvent.click(screen.getByRole('option', { name: /Олег/ }))
+  expect(second.getByLabelText('Исполнитель').textContent).toBe('Олег')
+  expect(second.getByText('Введено редактором')).toBeTruthy()
   expect(second.getByText('Требует уточнения')).toBeTruthy()
   expect(second.getByText('К какому сроку нужно выполнить поручение?')).toBeTruthy()
   fireEvent.click(second.getByLabelText('Срок'))
   fireEvent.click(screen.getByRole('gridcell', { name: /15 декабря 2026/ }))
   expect(second.getByText('Готово к проверке')).toBeTruthy()
-  expect(second.getAllByText('Введено редактором')).toHaveLength(2)
+  expect(second.getByLabelText('Срок').textContent).toBe('15 декабря 2026')
   expect(first.getByLabelText('Исполнитель').textContent).toBe('Анна')
   expect(first.getByLabelText('Срок').textContent).toBe('11 декабря 2026')
-  expect(second.getByText(sample.segments[1].text)).toBeTruthy()
-  fireEvent.change(second.getByLabelText('Формулировка'), { target: { value: '  ' } })
-  expect(second.getByText('Требует уточнения')).toBeTruthy()
+  expect(second.getByText(quote)).toBeTruthy()
 })
 
 test('entering a date first keeps the assignee question until the editor answers it', () => {
   render(React.createElement(Screen))
-  const card = within(screen.getAllByRole('article')[1])
+  const card = proposalCard(banners)
   fireEvent.click(card.getByLabelText('Срок'))
   fireEvent.click(screen.getByRole('gridcell', { name: /15 декабря 2026/ }))
+  expect(card.getByText('Введено редактором')).toBeTruthy()
   expect(card.getByText('Кто возьмёт это поручение?')).toBeTruthy()
   fireEvent.click(card.getByLabelText('Исполнитель'))
   fireEvent.click(screen.getByRole('option', { name: /Анна/ }))
