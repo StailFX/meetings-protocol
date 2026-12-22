@@ -264,6 +264,13 @@ def _latest_runs_by_meeting(store, db, owner):
             "actionCount": len(actions),
             "publishedCount": published_count,
             "sourceRevisionId": run.get("sourceRevisionId"),
+            "_sortKey": (
+                run.get("updatedAt") or "",
+                run.get("createdAt") or "",
+                run.get("meetingDate") or "",
+                int(run.get("revision") or 0),
+                run.get("runId") or "",
+            ),
         }
         by_meeting.setdefault(mid, []).append(info)
     return by_meeting
@@ -272,10 +279,27 @@ def _latest_runs_by_meeting(store, db, owner):
 def _pick_latest_run(candidates, source_revision_id):
     if not candidates:
         return None
-    for item in reversed(candidates):
+
+    def _sort_key(item):
+        if "_sortKey" in item:
+            return item["_sortKey"]
+        return (
+            item.get("updatedAt") or "",
+            item.get("createdAt") or "",
+            item.get("meetingDate") or "",
+            int(item.get("revision") or 0),
+            item.get("runId") or "",
+        )
+
+    ordered = sorted(candidates, key=_sort_key)
+    chosen = None
+    for item in reversed(ordered):
         if item.get("sourceRevisionId") == source_revision_id:
-            return item
-    return candidates[-1]
+            chosen = item
+            break
+    if chosen is None:
+        chosen = ordered[-1]
+    return {k: v for k, v in chosen.items() if k != "_sortKey"}
 
 
 def get_meeting(store, owner, meeting_id, revision_id=None):

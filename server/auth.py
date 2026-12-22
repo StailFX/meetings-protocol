@@ -454,15 +454,66 @@ class Auth:
                 code="plan_limit_exceeded",
             )
 
-    def record_live_run(self, team_id):
+    def reserve_live_run(self, owner, run_id, month=None):
+        """Atomically check the team's plan and reserve one monthly live run for run_id (idempotent)."""
         now = time.time()
-        month = self.current_month()
-        with self.store.transaction("auth:usage:" + team_id) as db:
+        month = month or self.current_month()
+        raw_id = str(run_id)
+        scoped_id = raw_id if raw_id.startswith(f"{owner}:") else f"{owner}:{raw_id}"
+        with self.store.transaction("auth:usage:" + owner) as db:
+            existing = self.store.execute(
+                db,
+                "SELECT id FROM ai_usage WHERE owner=? AND kind='live_run' AND id IN (?,?)",
+                (owner, raw_id, scoped_id),
+            ).fetchone()
+            if existing:
+                return existing[0]
+            plan_row = self.store.execute(
+                db, "SELECT plan FROM teams WHERE id=?", (owner,)
+            ).fetchone()
+            plan = plan_row[0] if plan_row and plan_row[0] in PLAN_LIMITS else "team"
+            count_row = self.store.execute(
+                db,
+                "SELECT COUNT(*) FROM ai_usage WHERE owner=? AND month=? AND kind='live_run'",
+                (owner, month),
+            ).fetchone()
+            if int(count_row[0] if count_row else 0) >= PLAN_LIMITS[plan]:
+                raise FlowError(
+                    402,
+                    "Месячный лимит авторазборов исчерпан. Переключите тариф в разделе «Команда» или используйте разбор по репликам.",
+                    code="plan_limit_exceeded",
+                )
             self.store.execute(
                 db,
                 "INSERT INTO ai_usage(id,owner,month,kind,created_at) VALUES(?,?,?,?,?)",
-                (uid(), team_id, month, "live_run", now),
+                (scoped_id, owner, month, "live_run", now),
             )
+        return scoped_id
+
+    def release_live_run(self, owner, run_id):
+        """Release a reservation when run creation fails before commit."""
+        if not run_id:
+            return
+        raw_id = str(run_id)
+        scoped_id = raw_id if raw_id.startswith(f"{owner}:") else f"{owner}:{raw_id}"
+        with self.store.transaction("auth:usage:" + owner) as db:
+            self.store.execute(
+                db,
+                "DELETE FROM ai_usage WHERE owner=? AND kind='live_run' AND id IN (?,?)",
+                (owner, raw_id, scoped_id),
+            )
+
+    def claim_live_run(self, team_id):
+        """Atomically check the team's plan and reserve one monthly live run."""
+        return self.reserve_live_run(team_id, uid())
+
+    def refund_live_run(self, team_id, usage_id):
+        """Release a reservation when building the run fails before completion."""
+        self.release_live_run(team_id, usage_id)
+
+    def record_live_run(self, team_id, run_id=None):
+        """Backward-compatible alias for callers outside the request flow."""
+        return self.reserve_live_run(team_id, run_id or uid())
 
     def session_payload(self, member, token=None):
         teams = self.user_teams(member.user_id) if (not member.legacy and member.user_id) else None
@@ -635,6 +686,9 @@ def logout(request: Request, response: Response, auth: Auth = Depends(team_auth)
     response.delete_cookie(
         AUTH_COOKIE, path="/api", httponly=True, secure=auth.secure_cookie, samesite=auth.samesite
     )
+    response.delete_cookie(
+        LEGACY_COOKIE, path="/api", httponly=True, secure=auth.secure_cookie, samesite=auth.samesite
+    )
     return {"ok": True}
 
 
@@ -737,9 +791,11 @@ def change_password(
     member: Member = Depends(current_member),
     auth: Auth = Depends(team_auth),
 ):
+    attempt_key = auth.claim_attempt(f"password:{member.user_id}", auth.client_ip(request))
     rows = auth.read("SELECT password_hash FROM users WHERE id=?", (member.user_id,))
     if not rows or not verify_password(body.currentPassword, rows[0][0]):
         raise FlowError(401, "Неверный текущий пароль.", code="bad_credentials")
+    auth.clear_attempts(attempt_key)
     check_password(body.newPassword)
     password_hash = hash_password(body.newPassword)
     with auth.store.transaction("auth:session:" + member.user_id) as db:
@@ -1119,6 +1175,7 @@ def remove_member(
                     member.team_id,
                     {"id": user_id, "name": from_row[0]},
                     {"id": reassignToUserId, "name": dest_row[0]},
+                    actor_name=member.name or "Владелец команды",
                 )
         ex(db, "DELETE FROM memberships WHERE team_id=? AND user_id=?", (member.team_id, user_id))
         ex(db, "DELETE FROM auth_sessions WHERE team_id=? AND user_id=?", (member.team_id, user_id))

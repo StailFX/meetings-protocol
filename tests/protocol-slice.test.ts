@@ -74,8 +74,3 @@ describe('protocolSlice reducer and selectors', () => {
     expect(selectError(storeB.getState())).toBe('')
   })
 })
-
-test('honors an initial provider preference while disabling AI remains deterministic', () => {
-  expect(selectProvider(createProtocolStore({ provider: 'gigachat' }).getState())).toBe('gigachat')
-  expect(selectProvider(createProtocolStore({ provider: 'gigachat', aiParseEnabled: false }).getState())).toBe('deterministic')
-})

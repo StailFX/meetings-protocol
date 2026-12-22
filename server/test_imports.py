@@ -379,6 +379,30 @@ class Imports(unittest.TestCase):
         self.assertEqual(saved["participants"], ["Анна", "Олег"])
         self.assertEqual(saved["transcript"]["segments"][0]["speakerId"], "Анна")
 
+    def test_pick_latest_run_is_deterministic_regardless_of_candidate_order(self):
+        older = {
+            "runId": "run-a",
+            "phase": "review",
+            "actionCount": 1,
+            "publishedCount": 0,
+            "sourceRevisionId": "rev-1",
+            "createdAt": "2026-12-10T10:00:00Z",
+            "meetingDate": "2026-12-10",
+            "revision": 1,
+        }
+        newer = {
+            "runId": "run-b",
+            "phase": "published",
+            "actionCount": 1,
+            "publishedCount": 1,
+            "sourceRevisionId": "rev-1",
+            "createdAt": "2026-12-11T10:00:00Z",
+            "meetingDate": "2026-12-11",
+            "revision": 2,
+        }
+        self.assertEqual(imports._pick_latest_run([older, newer], "rev-1")["runId"], "run-b")
+        self.assertEqual(imports._pick_latest_run([newer, older], "rev-1")["runId"], "run-b")
+
 
 @unittest.skipUnless(
     os.environ.get("REPLICA_TEST_POSTGRES_DSN"), "set REPLICA_TEST_POSTGRES_DSN"

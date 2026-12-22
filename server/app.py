@@ -135,6 +135,16 @@ class ExternalRef(BaseModel):
     key: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
     url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
 
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value):
+        if value is None or value == "":
+            return None
+        parsed = urlparse(value)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError("URL должен начинаться с http:// или https://.")
+        return value
+
 
 class TaskCreate(Command):
     actor: Name | None = None
@@ -621,6 +631,7 @@ def create_app(path=None):
     max_live_runs_per_hour = _positive_limit("REPLICA_MAX_LIVE_RUNS_PER_HOUR")
     live_run_times = {}
     live_run_lock = threading.Lock()
+    live_slot_seq = 0
     max_assistant_runs_per_hour = _positive_limit(
         "REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR", default=30
     )
@@ -630,32 +641,35 @@ def create_app(path=None):
 
     def check_live_quota(team):
         """Reserve one live run for the team; returns a slot to refund on failure."""
+        nonlocal live_slot_seq
         if max_live_runs_per_hour <= 0:
             return None
         now = time.monotonic()
         cutoff = now - 3600.0
         with live_run_lock:
-            times = [ts for ts in live_run_times.get(team, []) if ts > cutoff]
-            if len(times) >= max_live_runs_per_hour:
-                live_run_times[team] = times
-                retry = max(1, int(times[0] - cutoff) + 1)
+            entries = [item for item in live_run_times.get(team, []) if item[0] > cutoff]
+            if len(entries) >= max_live_runs_per_hour:
+                live_run_times[team] = entries
+                retry = max(1, int(entries[0][0] - cutoff) + 1)
                 raise FlowError(
                     429,
                     "Превышен часовой лимит разборов GigaChat. Повторите позже или используйте ручной разбор.",
                     code="live_quota_exceeded",
                     headers={"Retry-After": str(retry)},
                 )
-            times.append(now)
-            live_run_times[team] = times
-        return now
+            live_slot_seq += 1
+            slot = (now, live_slot_seq)
+            entries.append(slot)
+            live_run_times[team] = entries
+        return slot
 
     def refund_live_quota(team, slot):
         if slot is None:
             return
         with live_run_lock:
-            times = live_run_times.get(team, [])
-            if slot in times:
-                times.remove(slot)
+            entries = live_run_times.get(team, [])
+            if slot in entries:
+                entries.remove(slot)
 
     def check_assistant_quota(team):
         """Reserve one assistant run slot; returns (slot, exhausted)."""
@@ -826,7 +840,7 @@ def create_app(path=None):
             if (
                 request.method != "DELETE"
                 and request.url.path != "/api/transcriptions"
-                and request.headers.get("content-type", "").split(";")[0]
+                and request.headers.get("content-type", "").split(";")[0].strip().lower()
                 != "application/json"
             ):
                 return add_cors_headers(request, JSONResponse(
@@ -902,8 +916,8 @@ def create_app(path=None):
             COOKIE,
             token,
             httponly=True,
-            secure=secure_cookies,
-            samesite="none" if (secure_cookies and cors_origins) else "strict",
+            secure=app.state.auth.secure_cookie,
+            samesite=app.state.auth.samesite,
             path="/api",
             max_age=2592000,
         )
@@ -970,10 +984,9 @@ def create_app(path=None):
         slot = check_live_quota(team) if mode == "live" else None
         try:
             return build()
-        except FlowError as exc:
-            if (exc.code or "").startswith("provider_"):
-                # A failed provider call must not burn the team's hourly quota.
-                refund_live_quota(team, slot)
+        except Exception:
+            # A failed build, rejected plan check, or transient error must not burn the team's hourly quota.
+            refund_live_quota(team, slot)
             raise
 
     def prepare_run_start(user, command: Start, on_progress=None, team_member=None):
@@ -989,30 +1002,40 @@ def create_app(path=None):
 
         enforce_plan = bool(team_member and not team_member.legacy and command.mode == "live")
 
-        def run_builder():
-            if enforce_plan:
-                app.state.auth.check_plan_limit(team_member.team_id)
-            kwargs = {}
-            if command.mode == "live":
-                kwargs["existing_tasks"] = [
-                    t for t in store.list_items(user, "tasks") if t.get("status") != "done" and not t.get("archived")
-                ]
-            if on_progress is not None:
-                kwargs["on_progress"] = on_progress
-            built = (
-                build_run(body, saved, **kwargs)
-                if saved is not None
-                else build_run(body, **kwargs)
-            )
-            if enforce_plan:
-                app.state.auth.record_live_run(team_member.team_id)
-            return built
+        def execute_start():
+            reserved_run_id = None
 
-        return lambda: store.start(
-            user,
-            body,
-            lambda: guarded_build(user, command.mode, run_builder),
-        )
+            def run_builder():
+                nonlocal reserved_run_id
+                if enforce_plan:
+                    reserved_run_id = app.state.auth.reserve_live_run(
+                        team_member.team_id, uid()
+                    )
+                kwargs = {}
+                if command.mode == "live":
+                    kwargs["existing_tasks"] = [
+                        t for t in store.list_items(user, "tasks") if t.get("status") != "done" and not t.get("archived")
+                    ]
+                if on_progress is not None:
+                    kwargs["on_progress"] = on_progress
+                return (
+                    build_run(body, saved, **kwargs)
+                    if saved is not None
+                    else build_run(body, **kwargs)
+                )
+
+            try:
+                return store.start(
+                    user,
+                    body,
+                    lambda: guarded_build(user, command.mode, run_builder),
+                )
+            except Exception:
+                if enforce_plan and reserved_run_id is not None:
+                    app.state.auth.release_live_run(team_member.team_id, reserved_run_id)
+                raise
+
+        return execute_start
 
     @app.post("/api/runs")
     def start(command: Start, member: Member = writers):
@@ -1241,12 +1264,37 @@ def create_app(path=None):
         )
 
     @app.get("/api/followup/digest/latest")
-    def latest_followup_digest(meetingId: str | None = None, member: Member = readers):
+    def latest_followup_digest(
+        meetingId: str | None = None,
+        asOfDate: str | None = None,
+        member: Member = readers,
+    ):
         scope = (meetingId or "").strip() or "all"
-        return {"digest": store.get_latest_digest(member.owner, scope)}
+        expected_date = None
+        if asOfDate is not None and asOfDate.strip():
+            try:
+                expected_date = iso_date(asOfDate.strip())
+            except ValueError as exc:
+                raise FlowError(
+                    422,
+                    "Проверьте поля запроса, формат даты и часовой пояс.",
+                    code="validation",
+                    fields={"asOfDate": str(exc)},
+                ) from None
+        digest = store.get_latest_digest(member.owner, scope)
+        if expected_date is not None:
+            if not digest or digest.get("asOfDate") != expected_date:
+                raise FlowError(
+                    404, "Сводка на указанную дату не найдена.", code="not_found"
+                )
+        return {"digest": digest}
 
     @app.post("/api/followup/digest")
     def followup_digest(command: DigestRequest, member: Member = readers):
+        if member.role == "viewer" and command.mode == "live":
+            raise FlowError(
+                403, "Недостаточно прав для запуска ИИ-сводки.", code="forbidden"
+            )
         tasks_list = [t for t in store.list_items(member.owner, "tasks") if not t.get("archived")]
         questions_list = store.list_items(member.owner, "questions")
         titles = meeting_titles(member.owner)
@@ -1264,6 +1312,8 @@ def create_app(path=None):
                 fallback_reason=fallback_reason,
             ),
         )
+        if member.role == "viewer":
+            return digest
         scope = command.meetingId or "all"
         return store.save_digest(member.owner, scope, digest)
 
@@ -1273,7 +1323,7 @@ def create_app(path=None):
 
     @app.post("/api/agendas/suggest")
     def suggest_agenda_endpoint(command: AgendaSuggestRequest, member: Member = writers):
-        tasks_list = store.list_items(member.owner, "tasks")
+        tasks_list = [t for t in store.list_items(member.owner, "tasks") if not t.get("archived")]
         questions_list = store.list_items(member.owner, "questions")
         titles = meeting_titles(member.owner)
         exclude_refs = [ref.model_dump() for ref in command.excludeRefs]

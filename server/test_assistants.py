@@ -810,7 +810,7 @@ class AssistantsApiTests(unittest.TestCase):
             401,
         )
 
-        # Viewer CAN call digest (200) and CANNOT call agenda suggest (403)
+        # Viewer CAN call manual digest (200), CANNOT call live digest (403), and CANNOT call agenda suggest (403)
         viewer_digest = client.post(
             "/api/followup/digest",
             json={"asOfDate": "2026-12-14", "mode": "manual"},
@@ -819,6 +819,15 @@ class AssistantsApiTests(unittest.TestCase):
         self.assertEqual(viewer_digest.status_code, 200, viewer_digest.text)
         self.assertEqual(viewer_digest.json()["mode"], "manual")
         self.assertEqual(viewer_digest.headers.get("access-control-allow-origin"), ORIGIN)
+        self.assertNotIn("savedAt", viewer_digest.json())
+
+        viewer_live = client.post(
+            "/api/followup/digest",
+            json={"asOfDate": "2026-12-14", "mode": "live"},
+            headers={"X-Replica-Session": viewer_tok},
+        )
+        self.assertEqual(viewer_live.status_code, 403)
+        self.assertEqual(viewer_live.json()["code"], "forbidden")
 
         viewer_agenda = client.post(
             "/api/agendas/suggest",
@@ -838,7 +847,7 @@ class AssistantsApiTests(unittest.TestCase):
             failed_live = client.post(
                 "/api/followup/digest",
                 json={"asOfDate": "2026-12-14", "mode": "live"},
-                headers={"X-Replica-Session": viewer_tok},
+                headers={"X-Replica-Session": owner_tok},
             )
         self.assertEqual(failed_live.status_code, 200, failed_live.text)
         self.assertEqual(failed_live.json()["mode"], "fallback")
@@ -870,7 +879,7 @@ class AssistantsApiTests(unittest.TestCase):
             live_1 = client.post(
                 "/api/followup/digest",
                 json={"asOfDate": "2026-12-14", "mode": "live"},
-                headers={"X-Replica-Session": viewer_tok},
+                headers={"X-Replica-Session": owner_tok},
             )
         self.assertEqual(live_1.status_code, 200, live_1.text)
         self.assertEqual(live_1.json()["mode"], "live")
@@ -1019,6 +1028,93 @@ class AssistantsApiTests(unittest.TestCase):
             ).status_code,
             200,
         )
+
+    def test_viewer_digest_isolation_as_of_date_filter_and_archived_tasks_excluded_from_suggest(self):
+        from server import assistants
+
+        app = self.make_team_app()
+        client, owner_tok, viewer_tok = self.register_and_invite(app)
+        owner_headers = {"X-Replica-Session": owner_tok}
+        viewer_headers = {"X-Replica-Session": viewer_tok}
+
+        # Before any digest is saved, asOfDate filter returns 404 while omitted returns None
+        self.assertIsNone(client.get("/api/followup/digest/latest", headers=owner_headers).json()["digest"])
+        self.assertEqual(
+            client.get("/api/followup/digest/latest?asOfDate=2026-12-14", headers=owner_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get("/api/followup/digest/latest?asOfDate=bad-date", headers=owner_headers).status_code,
+            422,
+        )
+
+        # Owner saves a digest for 2026-12-14
+        saved = client.post(
+            "/api/followup/digest",
+            json={"asOfDate": "2026-12-14", "mode": "manual"},
+            headers=owner_headers,
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertTrue(saved.json().get("savedAt"))
+
+        # Viewer live digest is forbidden (0 LLM calls) and viewer manual digest does NOT overwrite saved_digests
+        with patch.object(provider, "call_gigachat", side_effect=AssertionError("viewer must not invoke LLM")):
+            denied = client.post(
+                "/api/followup/digest",
+                json={"asOfDate": "2026-12-20", "mode": "live"},
+                headers=viewer_headers,
+            )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["code"], "forbidden")
+
+        viewer_manual = client.post(
+            "/api/followup/digest",
+            json={"asOfDate": "2026-12-20", "mode": "manual"},
+            headers=viewer_headers,
+        )
+        self.assertEqual(viewer_manual.status_code, 200, viewer_manual.text)
+        self.assertEqual(viewer_manual.json()["asOfDate"], "2026-12-20")
+        self.assertNotIn("savedAt", viewer_manual.json())
+
+        # Latest saved digest is still owner's 2026-12-14 digest; mismatched asOfDate returns 404
+        latest_match = client.get("/api/followup/digest/latest?asOfDate=2026-12-14", headers=viewer_headers)
+        self.assertEqual(latest_match.status_code, 200, latest_match.text)
+        self.assertEqual(latest_match.json()["digest"]["asOfDate"], "2026-12-14")
+        self.assertEqual(
+            client.get("/api/followup/digest/latest?asOfDate=2026-12-20", headers=owner_headers).status_code,
+            404,
+        )
+
+        # Archive overdue task t2 -> must be excluded from POST /api/agendas/suggest and assistants.suggest_agenda
+        tasks = client.get("/api/tasks", headers=owner_headers).json()["tasks"]
+        t2 = next(t for t in tasks if t["id"].endswith("t2"))
+        arch = client.post(
+            f"/api/tasks/{t2['id']}",
+            json={"requestId": "arch-t2", "expectedRevision": t2["revision"], "patch": {"archived": True}},
+            headers=owner_headers,
+        )
+        self.assertEqual(arch.status_code, 200, arch.text)
+        suggested = client.post(
+            "/api/agendas/suggest",
+            json={"budgetMinutes": 60, "date": "2026-12-14", "mode": "manual"},
+            headers=owner_headers,
+        )
+        self.assertEqual(suggested.status_code, 200, suggested.text)
+        suggested_task_ids = {
+            it["ref"]["id"] for it in suggested.json()["items"] if it.get("ref") and it["ref"]["kind"] == "task"
+        }
+        self.assertNotIn(t2["id"], suggested_task_ids)
+
+        # Direct call to assistants.suggest_agenda also filters out archived=True tasks
+        direct = assistants.suggest_agenda(
+            [dict(SAMPLE_TASKS[1], archived=True)],
+            [],
+            SAMPLE_TITLES,
+            budget_minutes=20,
+            meeting_date="2026-12-14",
+            mode="manual",
+        )
+        self.assertFalse(any(it.get("ref") for it in direct["items"]))
 
 
 if __name__ == "__main__":

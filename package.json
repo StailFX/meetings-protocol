@@ -1,6 +1,6 @@
 {
   "name": "meetings-protocol",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,7 @@
     "test": "jest --runInBand --coverage",
     "build:prod": "vite build",
     "build": "npm run build:prod",
-    "test:e2e": "tsx tests/flow.e2e.cts",
+    "test:e2e": "node --experimental-strip-types tests/flow.e2e.mts",
     "guard:ui": "replica-ui-guard --app src",
     "pretest": "npm run guard:ui",
     "prebuild:prod": "npm run guard:ui",
@@ -23,7 +23,7 @@
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
     "@reduxjs/toolkit": "^2.16.0",
-    "@replica/ui": "file:vendor/replica-ui-0.1.3.tgz",
+    "@replica/ui": "file:vendor/replica-ui-0.1.4.tgz",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-redux": "^9.3.1"
@@ -54,6 +54,9 @@
             "paths": {
               "@replica/ui/api": [
                 "./node_modules/@replica/ui/dist/api/index.d.ts"
+              ],
+              "@replica/ui/runtime": [
+                "./node_modules/@replica/ui/dist/runtime/index.d.ts"
               ]
             },
             "jsx": "react-jsx",

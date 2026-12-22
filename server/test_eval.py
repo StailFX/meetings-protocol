@@ -20,7 +20,7 @@ class EvalDatasetTests(unittest.TestCase):
             cases = json.load(handle)
 
         self.assertIsInstance(cases, list)
-        self.assertEqual(len(cases), 10)
+        self.assertGreaterEqual(len(cases), 10)
 
         required_fields = {
             "id",

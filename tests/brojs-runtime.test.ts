@@ -61,6 +61,8 @@ describe('resolveSafeApiBaseUrl', () => {
       'https://replica.readmepls.ru.evil.com/api',
       'javascript:alert(1)',
       'https://user:pass@replica.readmepls.ru/api',
+      'https://replica.readmepls.ru/api\r\nX-Injected: 1',
+      '/api\n/evil',
     ]
     for (const candidate of untrusted) {
       expect(resolveSafeApiBaseUrl(candidate, { hostname: 'localhost' })).toBe('/api')
@@ -77,6 +79,11 @@ describe('resolveSafeApiBaseUrl', () => {
 describe('resolveSafeBoardHref & loadBrojsRuntime', () => {
   test('resolves board href with safe fallbacks', () => {
     expect(resolveSafeBoardHref('/custom-board', { hostname: 'localhost' })).toBe('/custom-board')
+    expect(resolveSafeBoardHref('https://replica.readmepls.ru/board', { hostname: 'localhost' })).toBe(
+      'https://replica.readmepls.ru/board',
+    )
+    expect(resolveSafeBoardHref('http://replica.readmepls.ru/board', { hostname: 'localhost' })).toBe('/board')
+    expect(resolveSafeBoardHref('/custom\r\nboard', { hostname: 'localhost' })).toBe('/board')
     expect(resolveSafeBoardHref(undefined, { hostname: 'ift-1.brojs.ru' })).toBe('/meetings-board')
     expect(resolveSafeBoardHref(undefined, { hostname: 'localhost' })).toBe('/board')
     expect(resolveSafeBoardHref('javascript:alert(1)', { hostname: 'ift-1.brojs.ru' })).toBe('/meetings-board')

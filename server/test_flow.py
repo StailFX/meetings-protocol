@@ -458,8 +458,12 @@ class FlowTest(unittest.TestCase):
             patch.dict("os.environ", env, clear=False),
             patch("server.provider.analyze", return_value=fake_analysis),
         ):
-            client = TestClient(create_app(self.path), base_url="http://localhost")
-            client.get("/api/session")
+            client = TestClient(create_app(self.path), base_url="https://localhost")
+            sess = client.get("/api/session")
+            self.assertEqual(sess.status_code, 200)
+            cookie_hdr = sess.headers.get("set-cookie", "").lower()
+            self.assertIn("secure", cookie_hdr)
+            self.assertIn("samesite=none", cookie_hdr)
             live1 = dict(self.input, mode="live", requestId="live-1")
             live2 = dict(self.input, mode="live", requestId="live-2")
             live3 = dict(self.input, mode="live", requestId="live-3")
@@ -975,3 +979,145 @@ class FlowTest(unittest.TestCase):
         deleted = self.client.delete("/api/agendas/ag-del-1")
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual(self.client.get("/api/agendas/ag-del-1").status_code, 404)
+
+    def test_external_ref_url_validation_case_insensitive_json_and_task_agenda_invariants(self):
+        # Content-Type matching is case- and whitespace-insensitive
+        mixed_ct = self.client.post(
+            "/api/tasks",
+            content=(
+                '{"requestId":"ct-1","actor":"Кира","title":"Проверить заголовок",'
+                '"assignee":"Кира","externalRef":{"provider":"linear","key":"L-1","url":"https://linear.app/t/1"}}'
+            ),
+            headers={"Content-Type": " Application/JSON ; charset=utf-8"},
+        )
+        self.assertEqual(mixed_ct.status_code, 200, mixed_ct.text)
+        task = mixed_ct.json()
+
+        # Unsafe ExternalRef.url schemes rejected on create and update
+        for bad_url in ("javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "ftp://example.com/x"):
+            bad_create = self.client.post(
+                "/api/tasks",
+                json={
+                    "requestId": f"bad-url-{bad_url[:4]}",
+                    "actor": "Кира",
+                    "title": "Плохая ссылка",
+                    "externalRef": {"url": bad_url},
+                },
+            )
+            self.assertEqual(bad_create.status_code, 422, bad_create.text)
+            bad_update = self.client.post(
+                f"/api/tasks/{task['id']}",
+                json={
+                    "requestId": f"bad-upd-{bad_url[:4]}",
+                    "expectedRevision": task["revision"],
+                    "actor": "Кира",
+                    "patch": {"externalRef": {"url": bad_url}},
+                },
+            )
+            self.assertEqual(bad_update.status_code, 422, bad_update.text)
+
+        # No-op null patches must NOT bump revision
+        for idx, noop_patch in enumerate(({"title": None}, {"archived": None}, {"dueDate": None}, {"notes": None})):
+            noop = self.client.post(
+                f"/api/tasks/{task['id']}",
+                json={
+                    "requestId": f"noop-{idx}",
+                    "expectedRevision": task["revision"],
+                    "actor": "Кира",
+                    "patch": noop_patch,
+                },
+            )
+            self.assertEqual(noop.status_code, 422, noop.text)
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").json()["revision"], 1)
+
+        # Archived task blocks status transitions until restored
+        archived = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={"requestId": "arch-inv", "expectedRevision": 1, "actor": "Кира", "patch": {"archived": True}},
+        )
+        self.assertEqual(archived.status_code, 200, archived.text)
+        blocked_status = self.client.post(
+            f"/api/tasks/{task['id']}",
+            json={
+                "requestId": "arch-status",
+                "expectedRevision": 2,
+                "actor": "Кира",
+                "patch": {"status": "in_progress"},
+            },
+        )
+        self.assertEqual(blocked_status.status_code, 409, blocked_status.text)
+
+        # save_agenda ignores client-supplied teamId and stores owner
+        agenda = self.client.post(
+            "/api/agendas",
+            json={
+                "requestId": "ag-owner",
+                "expectedRevision": 0,
+                "id": "ag-spoof",
+                "teamId": "team:spoofed",
+                "title": "Проверка владельца",
+                "date": "2026-12-23",
+                "budgetMinutes": "15",
+                "items": [],
+            },
+        )
+        self.assertEqual(agenda.status_code, 200, agenda.text)
+        self.assertNotEqual(agenda.json()["teamId"], "team:spoofed")
+        self.assertEqual(len(agenda.json()["teamId"]), 64)
+
+    def test_get_source_segment_links_and_linked_lists_use_source_segment_id_fallback(self):
+        import json as _json
+        from contextlib import closing
+        from server.store import Store
+
+        store = Store(self.path)
+        with closing(store.connect()) as db:
+            owner_key = db.execute("SELECT owner FROM runs WHERE id=?", (self.run["runId"],)).fetchone()[0]
+            mid = self.run["meetingId"]
+            db.execute(
+                "INSERT INTO tasks(id,owner,run_id,proposal_id,data) VALUES(?,?,?,?,?)",
+                (
+                    "t-src-only",
+                    owner_key,
+                    None,
+                    None,
+                    _json.dumps(
+                        {
+                            "id": "t-src-only",
+                            "meetingId": mid,
+                            "title": "Из source",
+                            "assignee": "Кира",
+                            "status": "todo",
+                            "assignmentState": "accepted",
+                            "segmentId": "",
+                            "source": {"meetingId": mid, "segmentId": "s1"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+            db.execute(
+                "INSERT INTO questions(id,owner,data) VALUES(?,?,?)",
+                (
+                    "q-src-only",
+                    owner_key,
+                    _json.dumps(
+                        {
+                            "id": "q-src-only",
+                            "meetingId": mid,
+                            "text": "Вопрос из source",
+                            "status": "open",
+                            "segmentId": "",
+                            "source": {"meetingId": mid, "segmentId": "s1"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+        src = self.client.get(f"/api/sources/{self.run['meetingId']}/segments/s1")
+        self.assertEqual(src.status_code, 200, src.text)
+        body = src.json()
+        self.assertEqual(body["segmentLinks"]["s1"]["tasks"], 1)
+        self.assertEqual(body["segmentLinks"]["s1"]["questions"], 1)
+        self.assertEqual([t["id"] for t in body["linkedTasks"]], ["t-src-only"])
+        self.assertEqual([q["id"] for q in body["linkedQuestions"]], ["q-src-only"])

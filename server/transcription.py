@@ -144,6 +144,7 @@ class TranscriptionService:
         self.asr = asr
         self.clock = clock
         self.lock = threading.Lock()
+        self._inflight_uploads: dict[str, int] = {}
         with closing(store.connect()) as db:
             store.execute(db, SCHEMA, ())
 
@@ -164,8 +165,8 @@ class TranscriptionService:
     def _save(self, job, expect_status=None):
         data = {k: v for k, v in job.items() if k not in ("id", "owner", "status", "created")}
         data["updatedAt"] = now_iso(self.clock())
-        query = "UPDATE transcription_jobs SET status=?, data=? WHERE id=?"
-        params = (job["status"], encode(data), job["id"])
+        query = "UPDATE transcription_jobs SET status=?, data=? WHERE id=? AND owner=?"
+        params = (job["status"], encode(data), job["id"], job["owner"])
         if expect_status:
             query += " AND status=?"
             params += (expect_status,)
@@ -185,23 +186,67 @@ class TranscriptionService:
 
     # -- API operations ----------------------------------------------------
     def check_quota(self, owner):
-        active = self._rows("owner=? AND status IN ('queued','processing')", (owner,))
-        if len(active) >= MAX_ACTIVE_PER_OWNER:
-            raise FlowError(429, "Уже идут 3 распознавания. Дождитесь их завершения или отмените одно.", code="too_many_jobs")
+        with self.lock:
+            active = self._rows("owner=? AND status IN ('queued','processing')", (owner,))
+            inflight = self._inflight_uploads.get(owner, 0)
+            if len(active) + inflight >= MAX_ACTIVE_PER_OWNER:
+                raise FlowError(429, "Уже идут 3 распознавания. Дождитесь их завершения или отмените одно.", code="too_many_jobs")
 
-    def create(self, owner, job_id, file, file_name, size, audio_format, duration_ms):
-        moment = self.clock()
-        data = {
-            "progress": 0, "stage": "queue", "file": file, "fileName": file_name,
-            "sizeBytes": size, "format": audio_format, "durationMs": duration_ms,
-            "attempts": 0, "createdAt": now_iso(moment), "updatedAt": now_iso(moment),
+    def reserve_upload_slot(self, owner):
+        with self.lock:
+            active = self._rows("owner=? AND status IN ('queued','processing')", (owner,))
+            inflight = self._inflight_uploads.get(owner, 0)
+            if len(active) + inflight >= MAX_ACTIVE_PER_OWNER:
+                raise FlowError(429, "Уже идут 3 распознавания. Дождитесь их завершения или отмените одно.", code="too_many_jobs")
+            self._inflight_uploads[owner] = inflight + 1
+
+    def release_upload_slot(self, owner):
+        with self.lock:
+            remaining = self._inflight_uploads.get(owner, 0) - 1
+            if remaining <= 0:
+                self._inflight_uploads.pop(owner, None)
+            else:
+                self._inflight_uploads[owner] = remaining
+
+    def create(self, owner, job_id, file, file_name, size, audio_format, duration_ms, *, slot_reserved=False):
+        with self.lock:
+            active = self._rows("owner=? AND status IN ('queued','processing')", (owner,))
+            inflight_other = max(0, self._inflight_uploads.get(owner, 0) - (1 if slot_reserved else 0))
+            if len(active) + inflight_other >= MAX_ACTIVE_PER_OWNER:
+                raise FlowError(429, "Уже идут 3 распознавания. Дождитесь их завершения или отмените одно.", code="too_many_jobs")
+            moment = self.clock()
+            data = {
+                "progress": 0, "stage": "queue", "file": file, "fileName": file_name,
+                "sizeBytes": size, "format": audio_format, "durationMs": duration_ms,
+                "attempts": 0, "createdAt": now_iso(moment), "updatedAt": now_iso(moment),
+            }
+            with closing(self.store.connect()) as db:
+                self.store.execute(
+                    db, "INSERT INTO transcription_jobs VALUES (?,?,?,?,?)",
+                    (job_id, owner, "queued", moment, encode(data)),
+                )
+                ahead = self.store.execute(
+                    db, "SELECT COUNT(*) FROM transcription_jobs WHERE status='queued' AND created<?",
+                    (moment,),
+                ).fetchone()
+                queue_position = 1 + int(ahead[0] if ahead else 0)
+            if slot_reserved:
+                remaining = self._inflight_uploads.get(owner, 0) - 1
+                if remaining <= 0:
+                    self._inflight_uploads.pop(owner, None)
+                else:
+                    self._inflight_uploads[owner] = remaining
+        return {
+            "jobId": job_id,
+            "status": "queued",
+            "progress": data["progress"],
+            "stage": data["stage"],
+            "fileName": data["fileName"],
+            "durationMs": data["durationMs"],
+            "createdAt": data["createdAt"],
+            "updatedAt": data["updatedAt"],
+            "queuePosition": queue_position,
         }
-        with closing(self.store.connect()) as db:
-            self.store.execute(
-                db, "INSERT INTO transcription_jobs VALUES (?,?,?,?,?)",
-                (job_id, owner, "queued", moment, encode(data)),
-            )
-        return self.view(self._get(owner, job_id))
 
     def view(self, job):
         body = {
@@ -253,15 +298,16 @@ class TranscriptionService:
         return items
 
     def delete(self, owner, job_id):
-        job = self._get(owner, job_id)
-        if job["status"] == "processing" and self.asr is not None:
-            try:
-                self.asr.cancel(job["id"])
-            except AsrUnavailable:
-                pass
-        self._delete_audio(job)
-        with closing(self.store.connect()) as db:
-            self.store.execute(db, "DELETE FROM transcription_jobs WHERE id=? AND owner=?", (job_id, owner))
+        with self.lock:
+            job = self._get(owner, job_id)
+            if job["status"] == "processing" and self.asr is not None:
+                try:
+                    self.asr.cancel(job["id"])
+                except AsrUnavailable:
+                    pass
+            self._delete_audio(job)
+            with closing(self.store.connect()) as db:
+                self.store.execute(db, "DELETE FROM transcription_jobs WHERE id=? AND owner=?", (job_id, owner))
 
     def import_meeting(self, owner, job_id, command):
         job = self._get(owner, job_id)
@@ -387,14 +433,26 @@ def build_transcript(result, speaker_map, text_map=None):
     words, segments = [], []
     for ordinal, segment in enumerate(result["segments"]):
         first = len(words)
-        original_words = segment["words"]
+        original_words = segment.get("words") or []
         replacement = (text_map or {}).get(segment["id"])
         if replacement is not None and replacement != segment.get("text"):
             # Only the segment boundaries remain reliable after a manual edit.
-            words.append({"w": replacement, "startMs": original_words[0]["startMs"],
-                          "endMs": max(w["endMs"] for w in original_words), "conf": None})
-        else:
+            start_ms = original_words[0]["startMs"] if original_words else int(segment.get("startMs") or 0)
+            end_ms = max(w["endMs"] for w in original_words) if original_words else int(segment.get("endMs") or start_ms)
+            if end_ms < start_ms:
+                end_ms = start_ms
+            words.append({"w": replacement, "startMs": start_ms, "endMs": end_ms, "conf": None})
+        elif original_words:
             words.extend(original_words)
+        else:
+            fallback_text = (segment.get("text") or "").strip(imports.JS_SPACE)
+            if not fallback_text:
+                raise FlowError(422, "Реплика не содержит текста для импорта.", code="invalid_import")
+            start_ms = int(segment.get("startMs") or 0)
+            end_ms = int(segment.get("endMs") or start_ms)
+            if end_ms < start_ms:
+                end_ms = start_ms
+            words.append({"w": fallback_text, "startMs": start_ms, "endMs": end_ms, "conf": None})
         group = words[first:]
         segments.append({
             "id": segment["id"],
@@ -548,26 +606,39 @@ def build_router(store, owner, *, asr=None, audio_dir=None, start_dispatcher=Non
     async def upload(request: Request, user=Depends(owner)):
         if asr is None:
             return unavailable("Распознавание аудио не настроено на сервере.")
-        await run_in_threadpool(service.check_quota, user)
-        job_id = uid()
-        path, name, size, audio_format = await receive_upload(request, audio_dir, job_id)
-        file = f"{job_id}.{audio_format}"
-        final = audio_dir / file
-        path.rename(final)
+        await run_in_threadpool(service.reserve_upload_slot, user)
+        slot_held = True
         try:
-            duration = await run_in_threadpool(asr.probe, file)
-        except AsrUnavailable:
-            final.unlink(missing_ok=True)
-            return unavailable()
-        except AsrRejected as rejected:
-            final.unlink(missing_ok=True)
-            if rejected.code == "too_long":
+            job_id = uid()
+            path, name, size, audio_format = await receive_upload(request, audio_dir, job_id)
+            file = f"{job_id}.{audio_format}"
+            final = audio_dir / file
+            path.rename(final)
+            try:
+                duration = await run_in_threadpool(asr.probe, file)
+            except AsrUnavailable:
+                final.unlink(missing_ok=True)
+                return unavailable()
+            except AsrRejected as rejected:
+                final.unlink(missing_ok=True)
+                if rejected.code == "too_long":
+                    raise FlowError(422, "Запись длиннее 3 часов. Разделите её на части.", code="too_long")
+                raise FlowError(422, "Не удалось прочитать аудиофайл. Возможно, он повреждён.", code="unreadable")
+            if duration > MAX_DURATION_MS:
+                final.unlink(missing_ok=True)
                 raise FlowError(422, "Запись длиннее 3 часов. Разделите её на части.", code="too_long")
-            raise FlowError(422, "Не удалось прочитать аудиофайл. Возможно, он повреждён.", code="unreadable")
-        if duration > MAX_DURATION_MS:
-            final.unlink(missing_ok=True)
-            raise FlowError(422, "Запись длиннее 3 часов. Разделите её на части.", code="too_long")
-        return await run_in_threadpool(service.create, user, job_id, file, name, size, audio_format, duration)
+            try:
+                created = await run_in_threadpool(
+                    service.create, user, job_id, file, name, size, audio_format, duration, slot_reserved=True
+                )
+                slot_held = False
+                return created
+            except Exception:
+                final.unlink(missing_ok=True)
+                raise
+        finally:
+            if slot_held:
+                await run_in_threadpool(service.release_upload_slot, user)
 
     @router.get("")
     @router.get("/jobs")

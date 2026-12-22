@@ -212,7 +212,11 @@ class Store:
             if publish:
                 ids = {action["id"]: action["taskId"] for action in run["actions"]}
                 result = {"taskIds": [ids[i] for i in body["proposalIds"]], "run": run}
-            self.execute(db, "UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
+            self.execute(
+                db,
+                "UPDATE runs SET data=? WHERE id=? AND owner=?",
+                (encode(run), run_id, owner),
+            )
             self.execute(
                 db,
                 "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
@@ -253,7 +257,11 @@ class Store:
                 saver.delete_thread(run_id)
                 drive_review(saver, run)
 
-            self.execute(db, "UPDATE runs SET data=? WHERE id=?", (encode(run), run_id))
+            self.execute(
+                db,
+                "UPDATE runs SET data=? WHERE id=? AND owner=?",
+                (encode(run), run_id, owner),
+            )
             self.execute(
                 db,
                 "INSERT INTO receipts VALUES(?,?,?,?,NULL,NULL)",
@@ -678,12 +686,14 @@ class Store:
         linked_tasks = [
             t
             for t in meeting_tasks
-            if segment_id is None or t.get("segmentId") == segment_id
+            if segment_id is None
+            or (t.get("segmentId") or (t.get("source") or {}).get("segmentId")) == segment_id
         ]
         linked_questions = [
             q
             for q in meeting_questions
-            if segment_id is None or q.get("segmentId") == segment_id
+            if segment_id is None
+            or (q.get("segmentId") or (q.get("source") or {}).get("segmentId")) == segment_id
         ]
         linked_decisions = [
             d
@@ -965,6 +975,11 @@ class Store:
                     _append_activity(task, actor_name, "accepted")
                 changed = True
             elif next_status is not None:
+                if task.get("archived") and patch.get("archived") is not False:
+                    raise FlowError(
+                        409,
+                        "Архивное поручение нельзя переводить в другой статус. Сначала верните его из архива.",
+                    )
                 allowed_next = {
                     "todo": {"in_progress", "done"},
                     "in_progress": {"todo", "done"},
@@ -983,35 +998,51 @@ class Store:
 
             if has_content_edit:
                 details = []
+                content_changed = False
                 if "title" in patch and patch["title"] is not None:
-                    task["title"] = patch["title"]
-                    details.append("формулировка")
+                    if patch["title"] != task.get("title"):
+                        task["title"] = patch["title"]
+                        details.append("формулировка")
+                        content_changed = True
                 if "dueDate" in patch:
-                    task["dueDate"] = patch["dueDate"]
-                    details.append(f"срок {patch['dueDate'] or 'снят'}")
+                    if patch["dueDate"] != task.get("dueDate"):
+                        task["dueDate"] = patch["dueDate"]
+                        details.append(f"срок {patch['dueDate'] or 'снят'}")
+                        content_changed = True
                 if "notes" in patch:
                     val = (patch["notes"] or "").strip()
-                    if val:
-                        task["notes"] = val
-                    else:
-                        task.pop("notes", None)
-                    details.append("заметка")
+                    prev_notes = task.get("notes") or ""
+                    if val != prev_notes:
+                        if val:
+                            task["notes"] = val
+                        else:
+                            task.pop("notes", None)
+                        details.append("заметка")
+                        content_changed = True
                 if "externalRef" in patch:
-                    if patch["externalRef"]:
-                        task["externalRef"] = patch["externalRef"]
-                    else:
-                        task.pop("externalRef", None)
-                    details.append("внешняя ссылка")
+                    prev_ref = task.get("externalRef")
+                    next_ref = patch["externalRef"] or None
+                    if next_ref != prev_ref:
+                        if next_ref:
+                            task["externalRef"] = next_ref
+                        else:
+                            task.pop("externalRef", None)
+                        details.append("внешняя ссылка")
+                        content_changed = True
                 if "archived" in patch and patch["archived"] is not None:
-                    task["archived"] = bool(patch["archived"])
-                    _append_activity(
-                        task,
-                        actor_name,
-                        "archived" if task["archived"] else "restored",
-                    )
-                elif details:
+                    next_archived = bool(patch["archived"])
+                    if next_archived != bool(task.get("archived", False)):
+                        task["archived"] = next_archived
+                        _append_activity(
+                            task,
+                            actor_name,
+                            "archived" if task["archived"] else "restored",
+                        )
+                        content_changed = True
+                if details:
                     _append_activity(task, actor_name, "edited", ", ".join(details))
-                changed = True
+                if content_changed:
+                    changed = True
 
             if not changed:
                 raise FlowError(422, "Укажите изменение состояния, статуса или полей поручения.")
@@ -1087,14 +1118,14 @@ class Store:
                     )
         return synced_tasks
 
-    def reassign_member_open_tasks(self, db, owner, from_user, to_user):
+    def reassign_member_open_tasks(self, db, owner, from_user, to_user, actor_name="Владелец команды"):
         reassigned = 0
         rows = self.execute(
             db, "SELECT id, data FROM tasks WHERE owner=?", (owner,)
         ).fetchall()
         for task_id, raw in rows:
             task = _normalize_task(json.loads(raw))
-            if task.get("status") == "done":
+            if task.get("status") == "done" or task.get("archived"):
                 continue
             assignee_uid = task.get("assigneeUserId")
             belongs = (
@@ -1106,6 +1137,8 @@ class Store:
             task["assigneeUserId"] = to_user["id"]
             task["assignee"] = to_user["name"]
             task["assignmentState"] = "pending"
+            task.pop("rejectionReason", None)
+            _append_activity(task, actor_name, "reassigned", to_user["name"])
             task["revision"] += 1
             self.execute(
                 db,
@@ -1219,7 +1252,7 @@ class Store:
                 )
             saved = {
                 "id": agenda_id,
-                "teamId": body.get("teamId") or "demo",
+                "teamId": owner,
                 "title": body["title"],
                 "date": body["date"],
                 "budgetMinutes": body["budgetMinutes"],

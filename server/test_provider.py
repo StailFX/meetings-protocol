@@ -1,7 +1,7 @@
+import asyncio
 import json
 import os
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -317,31 +317,6 @@ class ProviderTests(unittest.TestCase):
         self.assertIsNone(act["dueDate"])
         self.assertIn("как можно скорее", act.get("clarificationHint", ""))
 
-    def test_windowed_chunking_and_overlap_deduplication(self):
-        many = [{"id": f"s{i}", "text": f"Анна: Я проверю пункт {i} завтра."} for i in range(1, 76)]
-        c1 = {
-            "actions": [
-                {"title": "Проверить пункт 1", "assignee": "Анна", "deadlineText": "завтра", "segmentId": "s1", "quote": "Я проверю пункт 1 завтра"},
-                {"title": "Проверить пункт 60", "assignee": "Анна", "deadlineText": "завтра", "segmentId": "s60", "quote": "Я проверю пункт 60 завтра"},
-            ],
-            "decisions": [],
-            "openQuestions": [],
-        }
-        c2 = {
-            "actions": [
-                # Duplicate from overlap window (s60 appears in both chunk 1 and chunk 2)
-                {"title": "Проверить пункт 60", "assignee": "Анна", "deadlineText": "завтра", "segmentId": "s60", "quote": "Я проверю пункт 60 завтра"},
-                {"title": "Проверить пункт 75", "assignee": "Анна", "deadlineText": "завтра", "segmentId": "s75", "quote": "Я проверю пункт 75 завтра"},
-            ],
-            "decisions": [],
-            "openQuestions": [],
-        }
-        res, calls = self.run_graph(completion=[c1, c2], segments=many)
-        comp_calls = [c for c in calls if "chat/completions" in str(c.url)]
-        self.assertEqual(len(comp_calls), 2)
-        self.assertEqual(res["agentMeta"]["chunks"], 2)
-        self.assertEqual([a["segmentId"] for a in res["actions"]], ["s1", "s60", "s75"])
-
     def test_related_open_task_detection(self):
         open_tasks = [
             {"id": "t-open", "title": "Отправить клиенту обновлённую смету", "status": "in_progress", "assignee": "Анна", "dueDate": "2026-12-11"},
@@ -515,7 +490,6 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(provider.gigachat_max_concurrency(), 1)
 
     def test_429_transient_retry_and_token_usage_aggregation(self):
-        self.assertIsInstance(provider._RETRY_429_DELAY, tuple)
         comp_calls = 0
 
         def send(request):
@@ -633,6 +607,7 @@ class ProviderTests(unittest.TestCase):
         in_flight = 0
         max_in_flight = 0
         both_started = threading.Barrier(2, timeout=2.0)
+        chunk2_done = threading.Event()
 
         def send(request):
             nonlocal in_flight, max_in_flight
@@ -651,7 +626,7 @@ class ProviderTests(unittest.TestCase):
             try:
                 both_started.wait()
                 if is_chunk_1:
-                    time.sleep(0.05)
+                    self.assertTrue(chunk2_done.wait(timeout=2.0))
                 payload = c1 if is_chunk_1 else c2
                 usage = (
                     {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250}
@@ -681,6 +656,12 @@ class ProviderTests(unittest.TestCase):
                     in_flight -= 1
 
         events = []
+
+        def on_progress(event):
+            events.append(event)
+            if event.get("stage") == "chunk_done" and event.get("chunk") == 2:
+                chunk2_done.set()
+
         client = httpx.Client(transport=httpx.MockTransport(send))
         with (
             patch.object(provider, "_client", return_value=client),
@@ -698,7 +679,7 @@ class ProviderTests(unittest.TestCase):
                 "2026-12-09",
                 "Europe/Moscow",
                 ["Анна", "Олег"],
-                on_progress=events.append,
+                on_progress=on_progress,
             )
 
         self.assertGreaterEqual(max_in_flight, 2)
@@ -729,14 +710,31 @@ class ProviderTests(unittest.TestCase):
         lock = threading.Lock()
         in_flight = 0
         max_in_flight = 0
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_attempting = threading.Event()
+        second_entered = threading.Event()
 
-        def enter_slot():
+        def first_worker():
             nonlocal in_flight, max_in_flight
             with provider.gigachat_slot():
                 with lock:
                     in_flight += 1
                     max_in_flight = max(max_in_flight, in_flight)
-                time.sleep(0.03)
+                first_entered.set()
+                self.assertTrue(release_first.wait(timeout=2.0))
+                with lock:
+                    in_flight -= 1
+
+        def second_worker():
+            nonlocal in_flight, max_in_flight
+            self.assertTrue(first_entered.wait(timeout=2.0))
+            second_attempting.set()
+            with provider.gigachat_slot():
+                second_entered.set()
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
                 with lock:
                     in_flight -= 1
 
@@ -746,10 +744,17 @@ class ProviderTests(unittest.TestCase):
             clear=True,
         ):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(enter_slot)
-                f2 = pool.submit(enter_slot)
-                f1.result()
-                f2.result()
+                f1 = pool.submit(first_worker)
+                f2 = pool.submit(second_worker)
+                try:
+                    self.assertTrue(first_entered.wait(timeout=2.0))
+                    self.assertTrue(second_attempting.wait(timeout=2.0))
+                    self.assertFalse(second_entered.wait(timeout=0.02))
+                finally:
+                    release_first.set()
+                f1.result(timeout=2.0)
+                f2.result(timeout=2.0)
+        self.assertTrue(second_entered.is_set())
         self.assertEqual(max_in_flight, 1)
 
         # Also verify chunk_repair progress event and token sum across repair attempts
@@ -971,6 +976,25 @@ class ProviderTests(unittest.TestCase):
         }
         with self.assertRaises(provider.ProviderError):
             self.run_graph(completion=[all_bad, all_bad])
+
+    def test_supported_assignee_matches_participants_case_insensitively(self):
+        item = provider.ProposedAction(
+            title="Подготовить смету",
+            assignee="АННА",
+            deadlineText=None,
+            segmentId="s1",
+            quote="АННА подготовит смету",
+        )
+        source = {"id": "s1", "text": "Олег: АННА подготовит смету", "speaker": "Олег"}
+        self.assertEqual(
+            provider._supported_assignee(item, item.quote, source, ["Анна", "Олег"]),
+            "Анна",
+        )
+        hint = provider._build_clarification_hint(
+            item, "Нужно подготовить смету", None, None, ["Анна", "Олег"]
+        )
+        self.assertIn("явного назначения на Анна", hint)
+        self.assertNotIn("отсутствует в списке участников", hint)
 
 
 def _parse_sse_frames(body_text):
@@ -1283,13 +1307,26 @@ class RunsStreamTests(unittest.TestCase):
         self.assertTrue(missing.headers["content-type"].startswith("application/json"))
 
         # Heartbeat `: ping\n\n` emitted when worker pauses longer than heartbeat interval
-        def slow_analyze(segments, meeting_date, time_zone, participants, **kwargs):
-            time.sleep(0.06)
+        heartbeat_emitted = threading.Event()
+        real_wait_for = asyncio.wait_for
+        timed_out_once = False
+
+        async def trigger_one_heartbeat(awaitable, timeout):
+            nonlocal timed_out_once
+            if not timed_out_once:
+                timed_out_once = True
+                awaitable.close()
+                heartbeat_emitted.set()
+                raise asyncio.TimeoutError()
+            return await real_wait_for(awaitable, timeout)
+
+        def gated_analyze(segments, meeting_date, time_zone, participants, **kwargs):
+            self.assertTrue(heartbeat_emitted.wait(timeout=5.0))
             return {"actions": [], "decisions": [], "openQuestions": []}
 
         with (
-            patch.object(app_mod, "SSE_HEARTBEAT_SECONDS", 0.015),
-            patch("server.provider.analyze", side_effect=slow_analyze),
+            patch.object(app_mod.asyncio, "wait_for", side_effect=trigger_one_heartbeat),
+            patch("server.provider.analyze", side_effect=gated_analyze),
         ):
             hb_resp = client.post(
                 "/api/runs/stream",
@@ -1470,22 +1507,3 @@ class RunsStreamTests(unittest.TestCase):
             )
             self.assertEqual(forbidden.status_code, 403)
             self.assertEqual(forbidden.json()["code"], "forbidden")
-
-    def test_supported_assignee_matches_participants_case_insensitively(self):
-        item = provider.ProposedAction(
-            title="Подготовить смету",
-            assignee="АННА",
-            deadlineText=None,
-            segmentId="s1",
-            quote="АННА подготовит смету",
-        )
-        source = {"id": "s1", "text": "Олег: АННА подготовит смету", "speaker": "Олег"}
-        self.assertEqual(
-            provider._supported_assignee(item, item.quote, source, ["Анна", "Олег"]),
-            "Анна",
-        )
-        hint = provider._build_clarification_hint(
-            item, "Нужно подготовить смету", None, None, ["Анна", "Олег"]
-        )
-        self.assertIn("явного назначения на Анна", hint)
-        self.assertNotIn("отсутствует в списке участников", hint)

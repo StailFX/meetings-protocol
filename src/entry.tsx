@@ -1,115 +1,27 @@
 /// <reference types="vite/client" />
-import { useEffect, useState, type ComponentType } from 'react'
+import { type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Provider } from 'react-redux'
-import { Button } from '@replica/ui'
-import Screen from './Screen'
-import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from './LiveProtocol'
-import { api, setApiBaseUrl } from './protocolApi'
+import type { ProtocolContext } from './LiveProtocol'
 import {
-  getDefaultBrojsRuntime,
   loadBrojsRuntime,
   resolveBooleanFeature,
+  resolveSafeApiBaseUrl,
   type BrojsRuntimeConfig,
 } from './brojsRuntime'
+import { ProtocolApp, StandaloneProtocol } from './protocol/ProtocolApp'
 import { createProtocolStore, type ProtocolStore } from './store'
 import { ProtocolEmotionProvider } from './theme'
 
 export const contractVersion = 1 as const
 
-const standaloneServices: NonNullable<ProtocolContext['services']> = {
-  listMeetings: () => api<{ meetings: ProtocolMeetingItem[] }>('/runs').then((d) => d.meetings ?? []),
+const ROOT_OPTIONS = { identifierPrefix: 'replica-protocol-' } as const
+
+function ConfiguredStandalone(props: { runtime?: BrojsRuntimeConfig; store?: ProtocolStore }) {
+  return <StandaloneProtocol {...props} envBoardUrl={import.meta.env.VITE_BOARD_URL} />
 }
 
-function resolveBoardUrl(): string | undefined {
-  if (import.meta.env.VITE_BOARD_URL) return import.meta.env.VITE_BOARD_URL
-  if (typeof window !== 'undefined' && window.location.hostname.toLowerCase() === 'ift-1.brojs.ru') {
-    return '/meetings-board'
-  }
-  return undefined
-}
-
-function ProtocolApp({
-  context,
-  boardUrl,
-  aiParseEnabled,
-  store,
-}: {
-  context?: ProtocolContext
-  boardUrl?: string
-  aiParseEnabled?: boolean
-  store?: ProtocolStore
-}) {
-  const demo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('demo') === '1'
-  const search = typeof location !== 'undefined' ? location.search : ''
-  const resolvedAiParse =
-    aiParseEnabled ??
-    resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
-  const [localStore] = useState(() => store ?? createProtocolStore({ aiParseEnabled: resolvedAiParse, provider: context?.appConfig?.defaultProvider }))
-  const activeStore = store ?? localStore
-
-  return (
-    <ProtocolEmotionProvider>
-      <Provider store={activeStore}>
-        {demo ? (
-          <>
-            <Button as="a" variant="secondary" href={location.pathname}>Вернуться к протоколу</Button>
-            <Screen />
-          </>
-        ) : (
-          <LiveProtocol
-            boardUrl={boardUrl ?? resolveBoardUrl()}
-            aiParseEnabled={resolvedAiParse}
-            context={context}
-          />
-        )}
-      </Provider>
-    </ProtocolEmotionProvider>
-  )
-}
-
-function StandaloneProtocol({
-  runtime,
-  store,
-}: {
-  runtime?: BrojsRuntimeConfig
-  store?: ProtocolStore
-}) {
-  const [resolvedRuntime, setResolvedRuntime] = useState<BrojsRuntimeConfig | undefined>(runtime)
-
-  useEffect(() => {
-    if (runtime) {
-      setResolvedRuntime(runtime)
-      return
-    }
-    let active = true
-    void loadBrojsRuntime().then((loaded) => {
-      if (active) setResolvedRuntime(loaded)
-    })
-    return () => {
-      active = false
-    }
-  }, [runtime])
-
-  const effective = resolvedRuntime ?? getDefaultBrojsRuntime()
-  const effectiveBoardUrl = import.meta.env.VITE_BOARD_URL || effective.boardHref
-
-  return (
-    <ProtocolApp
-      store={store}
-      boardUrl={effectiveBoardUrl}
-      aiParseEnabled={effective.aiParseEnabled}
-      context={{
-        basePath: '/meetings-protocol',
-        apiBaseUrl: effective.apiBaseUrl,
-        flags: { aiParse: effective.aiParseEnabled },
-        services: standaloneServices,
-      }}
-    />
-  )
-}
-
-export default { default: StandaloneProtocol }
+export default { default: ConfiguredStandalone }
 
 let standaloneRoot: Root | undefined
 let standaloneGeneration = 0
@@ -130,27 +42,40 @@ export function mount(
   arg2?: ProtocolContext | HTMLElement,
 ): { unmount: () => void } | void {
   if (isElement(arg1)) {
-    const context = arg2 as ProtocolContext | undefined
+    const rawContext = arg2 as ProtocolContext | undefined
+    const context =
+      rawContext && rawContext.apiBaseUrl !== undefined
+        ? { ...rawContext, apiBaseUrl: resolveSafeApiBaseUrl(rawContext.apiBaseUrl) }
+        : rawContext
     const search = typeof location !== 'undefined' ? location.search : ''
     const aiParseEnabled = resolveBooleanFeature('aiParse', context?.flags?.aiParse, search, true)
-    const store = createProtocolStore({ aiParseEnabled, provider: context?.appConfig?.defaultProvider })
-    const root = createRoot(arg1)
-    root.render(<ProtocolApp context={context} aiParseEnabled={aiParseEnabled} store={store} />)
+    const store = createProtocolStore({
+      aiParseEnabled,
+      provider: context?.appConfig?.defaultProvider,
+    })
+    const root = createRoot(arg1, ROOT_OPTIONS)
+    root.render(
+      <ProtocolApp
+        context={context}
+        envBoardUrl={import.meta.env.VITE_BOARD_URL}
+        aiParseEnabled={aiParseEnabled}
+        store={store}
+      />,
+    )
     return { unmount: () => root.unmount() }
   }
   const element = arg2 as HTMLElement | undefined
   if (!isElement(element)) return
-  const Component = typeof arg1 === 'function' ? arg1 : StandaloneProtocol
+  const Component = typeof arg1 === 'function' ? arg1 : ConfiguredStandalone
   unmount()
   const generation = ++standaloneGeneration
-  const root = createRoot(element)
+  const root = createRoot(element, ROOT_OPTIONS)
   standaloneRoot = root
-  if (Component === StandaloneProtocol) {
+  if (Component === ConfiguredStandalone) {
     void loadBrojsRuntime().then((runtime) => {
       if (generation !== standaloneGeneration || standaloneRoot !== root) return
-      setApiBaseUrl(runtime.apiBaseUrl)
       const store = createProtocolStore({ aiParseEnabled: runtime.aiParseEnabled })
-      root.render(<StandaloneProtocol runtime={runtime} store={store} />)
+      root.render(<ConfiguredStandalone runtime={runtime} store={store} />)
     })
     return
   }

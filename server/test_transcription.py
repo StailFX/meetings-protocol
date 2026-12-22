@@ -441,6 +441,65 @@ class TranscriptionApi(unittest.TestCase):
         )
         self.assertIn("DELETE", response.headers["access-control-allow-methods"])
 
+    def test_build_transcript_handles_empty_words_segment_with_and_without_edit(self):
+        empty_words_result = {
+            "model": "v4_rnnt",
+            "durationMs": 5_000,
+            "segments": [
+                {"id": "a1", "startMs": 1_000, "endMs": 2_500, "text": "Исходная реплика.", "speaker": None, "words": []},
+            ],
+        }
+        edited = transcription.build_transcript(empty_words_result, {"a1": "Анна"}, {"a1": "Исправленная реплика."})
+        self.assertEqual(edited["segments"][0]["rawText"], "Исправленная реплика.")
+        self.assertEqual((edited["segments"][0]["startMs"], edited["segments"][0]["endMs"]), (1_000, 2_500))
+        self.assertEqual(len(edited["words"]), 1)
+
+        unedited = transcription.build_transcript(empty_words_result, {"a1": "Анна"})
+        self.assertEqual(unedited["segments"][0]["rawText"], "Исходная реплика.")
+        self.assertEqual((unedited["segments"][0]["startMs"], unedited["segments"][0]["endMs"]), (1_000, 2_500))
+
+    def test_concurrent_uploads_enforce_quota_without_toctou_bypass(self):
+        import concurrent.futures
+        import threading
+
+        count_lock = threading.Lock()
+        in_probe = 0
+        all_three_in_probe = threading.Event()
+        release = threading.Event()
+        original_probe = self.asr.probe
+
+        def blocking_probe(file):
+            nonlocal in_probe
+            with count_lock:
+                in_probe += 1
+                if in_probe == 3:
+                    all_three_in_probe.set()
+            if not release.wait(timeout=5.0):
+                raise TimeoutError("probe release timeout")
+            return original_probe(file)
+
+        cookie_copy = dict(self.client.cookies)
+
+        def do_upload():
+            c = TestClient(self.app, base_url="http://localhost")
+            c.cookies.update(cookie_copy)
+            return c.post("/api/transcriptions", files={"file": ("clip.wav", WAV, "audio/wav")})
+
+        with patch.object(self.asr, "probe", side_effect=blocking_probe):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                in_flight = [pool.submit(do_upload) for _ in range(3)]
+                try:
+                    self.assertTrue(all_three_in_probe.wait(timeout=5.0))
+                    # While 3 uploads are still in probe (not yet inserted in DB), a 4th MUST be rejected with 429
+                    fourth = do_upload()
+                    self.assertEqual(fourth.status_code, 429, fourth.text)
+                    self.assertEqual(fourth.json()["code"], "too_many_jobs")
+                finally:
+                    release.set()
+                statuses = [f.result(timeout=5.0).status_code for f in in_flight]
+        self.assertEqual(statuses, [202, 202, 202])
+        self.assertEqual(self.service._inflight_uploads, {})
+
 
 TEST_DSN = os.environ.get("REPLICA_TEST_POSTGRES_DSN")
 

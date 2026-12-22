@@ -260,7 +260,8 @@ def _classify_sources(
         tid = task.get("id")
         mid = task.get("meetingId")
         if (
-            task.get("status") not in ("todo", "in_progress")
+            task.get("archived")
+            or task.get("status") not in ("todo", "in_progress")
             or not isinstance(tid, str)
             or not tid.strip()
             or not isinstance(mid, str)

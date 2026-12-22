@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -499,12 +500,63 @@ class AuthCase(unittest.TestCase):
         self.assertIn("assigneeUserId", response.json()["fields"])
 
     def test_teams_are_isolated(self):
+        from server.test_imports import import_body
+
         app = self.make_app()
         first, _ = self.register(app)
         second, _ = self.register(app, email="rival@example.com", team="Чужие")
+
+        # Create tasks, runs, meetings, sources, questions, agendas, and digest in team 1
         task = self.published_task(first, assignee="Лев")
+        meeting = first.post("/api/meetings", json=dict(import_body(), requestId="iso-m1")).json()
+        question = first.post(
+            "/api/questions",
+            json={"requestId": "iso-q1", "meetingId": meeting["id"], "text": "Секретный вопрос?"},
+        ).json()
+        agenda = first.post(
+            "/api/agendas",
+            json={
+                "requestId": "iso-ag1",
+                "expectedRevision": 0,
+                "id": "iso-agenda-1",
+                "title": "Секретная повестка",
+                "date": "2026-12-20",
+                "budgetMinutes": "30",
+                "items": [],
+            },
+        ).json()
+        self.assertEqual(
+            first.post("/api/followup/digest", json={"asOfDate": "2026-12-14", "mode": "manual"}).status_code,
+            200,
+        )
+
+        # Team 2 sees zero data and 404/None across every domain endpoint
         self.assertEqual(second.get("/api/tasks").json()["tasks"], [])
         self.assertEqual(second.get(f"/api/tasks/{task['id']}").status_code, 404)
+        self.assertEqual(second.get("/api/runs").json()["meetings"], [])
+        self.assertEqual(second.get(f"/api/runs/{task['runId']}").status_code, 404)
+        self.assertEqual(second.get("/api/meetings").json()["meetings"], [])
+        self.assertEqual(second.get(f"/api/meetings/{meeting['id']}").status_code, 404)
+        self.assertEqual(second.get(f"/api/sources/{meeting['id']}").status_code, 404)
+        self.assertEqual(second.get(f"/api/sources/{task['meetingId']}").status_code, 404)
+        self.assertEqual(second.get("/api/sources/search?q=смету").json()["results"], [])
+        self.assertEqual(second.get("/api/questions").json()["questions"], [])
+        self.assertEqual(
+            second.post(
+                f"/api/questions/{question['id']}",
+                json={"requestId": "iso-q-upd", "expectedRevision": 1, "status": "closed"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(second.get("/api/agendas").json()["agendas"], [])
+        self.assertEqual(second.get(f"/api/agendas/{agenda['id']}").status_code, 404)
+        self.assertIsNone(second.get("/api/followup/digest/latest").json()["digest"])
+        second_digest = second.post(
+            "/api/followup/digest", json={"asOfDate": "2026-12-14", "mode": "manual"}
+        ).json()
+        self.assertEqual(second_digest["risks"], [])
+        self.assertEqual(second_digest["highlights"], [])
+        self.assertEqual(second_digest["nextSteps"], [])
 
     def test_origin_checked_for_unsafe_methods(self):
         app = self.make_app(REPLICA_CORS_ORIGINS="https://ift-1.brojs.ru")
@@ -836,7 +888,16 @@ class AuthCase(unittest.TestCase):
         member = clients["member"]
 
         open_task = self.published_task(lead, assignee="Мария", request="reassign-open")
+        archived_task = self.published_task(lead, assignee="Мария", request="reassign-archived")
         done_task = self.published_task(lead, assignee="Мария", request="reassign-done")
+        # Archive archived_task so it is skipped by openTaskCount and reassignment
+        self.assertEqual(
+            lead.post(
+                f"/api/tasks/{archived_task['id']}",
+                json={"requestId": "arch-m", "expectedRevision": 1, "patch": {"archived": True}},
+            ).status_code,
+            200,
+        )
         # Mark done_task as accepted -> in_progress -> done so only open_task counts.
         self.assertEqual(
             member.post(
@@ -887,6 +948,12 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(updated_open["assignee"], "Лев")
         self.assertEqual(updated_open["assignmentState"], "pending")
         self.assertEqual(updated_open["revision"], 2)
+        self.assertEqual(updated_open["activity"][-1]["type"], "reassigned")
+        self.assertEqual(updated_open["activity"][-1]["detail"], "Лев")
+
+        untouched_archived = owner.get(f"/api/tasks/{archived_task['id']}").json()
+        self.assertEqual(untouched_archived["assigneeUserId"], ids["member"])
+        self.assertTrue(untouched_archived["archived"])
 
         untouched_done = owner.get(f"/api/tasks/{done_task['id']}").json()
         self.assertEqual(untouched_done["assigneeUserId"], ids["member"])
@@ -974,6 +1041,111 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(upgraded["team"]["monthlyRunsUsed"], 3)
         self.assertEqual(upgraded["team"]["monthlyRunsLimit"], 30)
 
+    def test_monthly_live_claim_is_atomic_and_refundable(self):
+        app = self.make_app()
+        owner, body = self.register(app)
+        team_id = body["team"]["id"]
+        self.assertEqual(owner.patch("/api/team/plan", json={"plan": "free"}).status_code, 200)
+        service = app.state.auth
+
+        def claim(_):
+            try:
+                return ("ok", service.claim_live_run(team_id))
+            except auth.FlowError as exc:
+                return (exc.code, None)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(claim, range(5)))
+        claimed = [slot for status, slot in results if status == "ok"]
+        blocked = [status for status, _ in results if status == "plan_limit_exceeded"]
+        self.assertEqual(len(claimed), 3)
+        self.assertEqual(len(blocked), 2)
+        self.assertEqual(service.team_billing(team_id)["monthlyRunsUsed"], 3)
+
+        service.refund_live_run(team_id, claimed[0])
+        self.assertEqual(service.team_billing(team_id)["monthlyRunsUsed"], 2)
+        replacement = service.claim_live_run(team_id)
+        self.assertTrue(replacement)
+        self.assertEqual(service.team_billing(team_id)["monthlyRunsUsed"], 3)
+
+        # Idempotent reserve_live_run reuses an existing reservation without burning a second slot
+        self.assertEqual(service.reserve_live_run(team_id, replacement), replacement)
+        self.assertEqual(service.team_billing(team_id)["monthlyRunsUsed"], 3)
+        service.release_live_run(team_id, replacement)
+        self.assertEqual(service.team_billing(team_id)["monthlyRunsUsed"], 2)
+
+    def test_concurrent_live_runs_at_free_limit_and_failure_refund(self):
+        from threading import Barrier
+        from server.provider import ProviderError
+
+        app = self.make_app()
+        owner, body = self.register(app)
+        team_id = body["team"]["id"]
+        token = body["sessionToken"]
+        self.assertEqual(owner.patch("/api/team/plan", json={"plan": "free"}).status_code, 200)
+
+        fake_analysis = {"actions": [], "decisions": [], "openQuestions": []}
+        base_payload = {
+            "participants": ["Анна"],
+            "mode": "live",
+            "meetingDate": "2026-12-18",
+            "timeZone": "Europe/Moscow",
+        }
+
+        # Seed 2/3 monthly usage via normal POST /api/runs
+        with patch("server.provider.analyze", return_value=fake_analysis):
+            for idx in range(2):
+                resp = owner.post(
+                    "/api/runs",
+                    json={**base_payload, "requestId": f"seed-free-{idx}", "transcript": f"Анна: Тест {idx}."},
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 2)
+
+        # Failed provider run must refund its reserved slot so usage stays 2/3
+        with patch("server.provider.analyze", side_effect=ProviderError("provider_unavailable", "down")):
+            failed = owner.post(
+                "/api/runs",
+                json={**base_payload, "requestId": "fail-provider", "transcript": "Анна: Ошибка модели."},
+            )
+            self.assertEqual(failed.status_code, 503, failed.text)
+        self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 2)
+
+        # Post-build commit / lease failure must ALSO refund its reserved slot so usage stays 2/3
+        def expire_lease_and_analyze(*_args, **_kwargs):
+            self.sql(app, "UPDATE receipts SET lease='stolen' WHERE owner=?", (team_id,))
+            return fake_analysis
+
+        with patch("server.provider.analyze", side_effect=expire_lease_and_analyze):
+            lease_lost = owner.post(
+                "/api/runs",
+                json={**base_payload, "requestId": "fail-lease", "transcript": "Анна: Истёкший lease."},
+            )
+            self.assertEqual(lease_lost.status_code, 409, lease_lost.text)
+        self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 2)
+
+        # Two concurrent POST /api/runs at 2/3: exactly one succeeds (200) and one gets 402 plan_limit_exceeded
+        start_gate = Barrier(2)
+
+        def concurrent_post(idx: int):
+            client = self.client(app)
+            start_gate.wait(timeout=5)
+            return client.post(
+                "/api/runs",
+                headers={"X-Replica-Session": token},
+                json={**base_payload, "requestId": f"race-live-{idx}", "transcript": f"Анна: Гонка {idx}."},
+            )
+
+        with patch("server.provider.analyze", return_value=fake_analysis):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(concurrent_post, (1, 2)))
+
+        statuses = sorted(r.status_code for r in responses)
+        self.assertEqual(statuses, [200, 402], [(r.status_code, r.text) for r in responses])
+        rejected = next(r for r in responses if r.status_code == 402)
+        self.assertEqual(rejected.json()["code"], "plan_limit_exceeded")
+        self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 3)
+
     def test_password_strength_rules_and_legacy_login_compatibility(self):
         app = self.make_app()
         client = self.client(app)
@@ -1031,6 +1203,39 @@ class AuthCase(unittest.TestCase):
             ).status_code,
             200,
         )
+
+    def test_change_password_rate_limit_and_logout_deletes_legacy_cookie(self):
+        app = self.make_app()
+        client, _ = self.register(app)
+        for _ in range(auth.LOGIN_LIMIT):
+            resp = client.post(
+                "/api/auth/password",
+                json={"currentPassword": "wrong-password", "newPassword": "Brand-New123!"},
+            )
+            self.assertEqual(resp.status_code, 401)
+        blocked = client.post(
+            "/api/auth/password",
+            json={"currentPassword": PASSWORD, "newPassword": "Brand-New123!"},
+        )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.json()["code"], "rate_limited")
+        self.assertEqual(blocked.headers["retry-after"], str(auth.LOGIN_WINDOW))
+
+        # After window slides, valid password change succeeds and clears attempts
+        self.sql(app, "UPDATE login_failures SET at=?", (time.time() - auth.LOGIN_WINDOW - 1,))
+        ok = client.post(
+            "/api/auth/password",
+            json={"currentPassword": PASSWORD, "newPassword": "Brand-New123!"},
+        )
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(self.sql(app, "SELECT COUNT(*) FROM login_failures")[0][0], 0)
+
+        # Logout deletes both AUTH_COOKIE and LEGACY_COOKIE
+        logout = client.post("/api/auth/logout", json={})
+        self.assertEqual(logout.status_code, 200)
+        set_cookies = "\n".join(logout.headers.get_list("set-cookie"))
+        self.assertIn(f"{auth.AUTH_COOKIE}=", set_cookies)
+        self.assertIn(f"{auth.LEGACY_COOKIE}=", set_cookies)
 
 
 @unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")

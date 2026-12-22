@@ -3,10 +3,11 @@ import { webcrypto } from 'node:crypto'
 import { ReadableStream, type ReadableStreamDefaultController } from 'node:stream/web'
 import { TextDecoder, TextEncoder } from 'node:util'
 import React from 'react'
+import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
 import { act, render, screen, within, fireEvent, waitFor } from '@testing-library/react'
 import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from '../src/LiveProtocol'
-import { api, setApiBaseUrl, sessionTokenKey, type Run, type Fields } from '../src/protocolApi'
+import { activeRunKey, api, ensureSession, resolveActiveRunKey, setApiBaseUrl, sessionTokenKey, type Run, type Fields } from '../src/protocolApi'
 import { createProtocolStore, selectAiParseEnabled, selectProvider, selectRuns, selectSelectedRunId } from '../src/store'
 import { ProtocolEmotionProvider } from '../src/theme'
 
@@ -135,7 +136,7 @@ test('creates a manual run, saves one answer, restores the server revision and p
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByLabelText('Способ разбора'))
   fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   let card = within(await screen.findByRole('article', { name: 'Отправить смету' }))
   fireEvent.click(card.getByLabelText('Исполнитель'))
   fireEvent.click(screen.getByRole('option', { name: /Анна/ }))
@@ -287,7 +288,7 @@ test('drops a definitively rejected creation and does not resubmit it on reload'
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   expect((await screen.findByRole('alert')).textContent).toContain('Неверные поля')
   expect(screen.getByLabelText('Расшифровка').getAttribute('aria-invalid')).toBe('true')
   expect(screen.getByText('Добавьте реплику.')).toBeTruthy()
@@ -308,7 +309,7 @@ test.each([429, 503])('allows manual submission after provider error %s', async 
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Текст встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   expect((await screen.findByRole('alert')).textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
   first.unmount()
   render(React.createElement(LiveProtocol))
@@ -316,7 +317,7 @@ test.each([429, 503])('allows manual submission after provider error %s', async 
   expect(screen.getByText('Олег')).toBeTruthy()
   fireEvent.click(screen.getByLabelText('Способ разбора'))
   fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   await screen.findByRole('article', { name: 'Отправить смету' })
 })
 
@@ -364,7 +365,7 @@ test('cross-origin apiBaseUrl sends include credentials, X-Replica-Session token
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
   fireEvent.click(screen.getByLabelText('Способ разбора'))
   fireEvent.click(screen.getByRole('option', { name: /По репликам/ }))
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   await screen.findByRole('article', { name: 'Отправить смету' })
 
   expect(sessionStorage.getItem(sessionTokenKey)).toBe(token1)
@@ -524,7 +525,7 @@ test('disabling automatic parsing explains the restriction and submits a manual 
   fireEvent.change(screen.getByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
   await screen.findByRole('article', { name: 'Отправить смету' })
 
   expect(submitted).toEqual([expect.objectContaining({ mode: 'manual', transcript: 'Отправить смету.' })])
@@ -605,7 +606,10 @@ test('timeout preserves input and reports a safe error after showing progress', 
   expect(screen.getByText(/GigaChat ищет поручения/)).toBeTruthy()
   act(() => { jest.advanceTimersByTime(5000) })
   expect(screen.getByText('Ждём черновик от сервиса…')).toBeTruthy()
-  reject(new DOMException('internal upstream message', 'TimeoutError'))
+  await act(async () => {
+    reject(new DOMException('internal upstream message', 'TimeoutError'))
+    await Promise.resolve()
+  })
   expect((await screen.findByRole('alert')).textContent).toContain('Сервер не ответил вовремя')
   expect(transcript.value).toBe('Смета')
   expect(button.hasAttribute('aria-busy')).toBe(false)
@@ -795,7 +799,7 @@ test('streams live progress events from /api/runs/stream and renders progress st
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await waitFor(() => expect(streamCalls).toHaveLength(1))
   expect(streamCalls[0].options.method).toBe('POST')
@@ -876,7 +880,7 @@ test('falls back to POST /api/runs when /api/runs/stream returns 404', async () 
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('article', { name: 'Отправить смету' })
   expect(calls.map((c) => c.path)).toEqual(['/api/runs/stream', '/api/runs'])
@@ -903,7 +907,7 @@ test('an SSE error preserves transcript and participants across reload', async (
   fireEvent.change(transcript, { target: { value: 'Важная расшифровка встречи' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   const alert = await screen.findByRole('alert')
   expect(alert.textContent).toContain('GigaChat сейчас недоступен. Повторите или выберите разбор без модели.')
@@ -938,7 +942,7 @@ test('falls back when stream body is missing', async () => {
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Тест без потока' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('article', { name: 'Отправить смету' })
   expect(requests.map((r) => r.path)).toEqual(['/api/runs/stream', '/api/runs'])
@@ -975,7 +979,7 @@ test('reload replays a pending request after a mid-stream disconnect', async () 
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Прерванный поток' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('alert')
   expect(replayCalls[0].body.requestId).toBeTruthy()
@@ -1006,7 +1010,7 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Проверка чтения тела' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   const networkAlert = await screen.findByRole('alert')
   expect(networkAlert.textContent).toBe('Нет связи с сервером. Проверьте подключение и повторите.')
@@ -1035,7 +1039,7 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
   fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Проверка отмены тела' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Олег' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   const abortAlert = await screen.findByRole('alert')
   expect(abortAlert.textContent).toBe('Запрос отменён.')
@@ -1043,7 +1047,8 @@ test('normalizes rejected res.text() on /api/runs/stream into a safe Russian Api
 })
 
 test('preserves a split Cyrillic character in the final SSE frame without a trailing newline', async () => {
-  Object.defineProperty(global, 'TextDecoder', { value: TextDecoder, configurable: true })
+  const originalTextDecoder = Object.getOwnPropertyDescriptor(globalThis, 'TextDecoder')
+  Object.defineProperty(globalThis, 'TextDecoder', { value: TextDecoder, configurable: true })
   try {
     const encoder = new TextEncoder()
     const liveRun = { ...base, mode: 'live', meetingTitle: 'Проверка TextDecoder' }
@@ -1059,7 +1064,7 @@ test('preserves a split Cyrillic character in the final SSE frame without a trai
     fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), { target: { value: 'Отправить смету.' } })
     fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
     fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-    fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
     await screen.findByRole('heading', { name: 'Проверка TextDecoder' })
     expect(screen.getAllByRole('article')).toHaveLength(liveRun.actions.length)
@@ -1068,7 +1073,11 @@ test('preserves a split Cyrillic character in the final SSE frame without a trai
       expect(card.getByLabelText<HTMLInputElement>('Формулировка').value).toBe(action.title)
     }
   } finally {
-    Reflect.deleteProperty(global, 'TextDecoder')
+    if (originalTextDecoder) {
+      Object.defineProperty(globalThis, 'TextDecoder', originalTextDecoder)
+    } else {
+      Reflect.deleteProperty(globalThis, 'TextDecoder')
+    }
   }
 })
 
@@ -1098,7 +1107,7 @@ test('deduplicates participants case-insensitively and auto-matches team account
   const participantsInput = screen.getByLabelText('Участники')
   fireEvent.change(participantsInput, { target: { value: 'Анна, АННА' } })
   fireEvent.keyDown(participantsInput, { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByRole('heading', { name: 'Отправить смету' })
   expect(submitted?.participants).toEqual(['Анна'])
@@ -1325,10 +1334,301 @@ test('402 plan_limit_exceeded shows Настроить тариф button navigat
   })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
   fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
-  fireEvent.click(screen.getByRole('button', { name: 'Создать черновик' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
 
   await screen.findByText('Лимит авторазборов тарифа Free (3 в месяц) исчерпан.')
   const planBtn = screen.getByRole('button', { name: 'Настроить тариф' })
   fireEvent.click(planBtn)
   expect(navigate).toHaveBeenCalledWith('/team')
+})
+
+test('unmounting or aborting context.signal during in-flight run never calls navigate or onChanged', async () => {
+  for (const trigger of ['unmount', 'abort'] as const) {
+    localStorage.clear()
+    sessionStorage.clear()
+    fetchMock.mockReset()
+    const pending = deferred<ResponseStub>()
+    fetchMock.mockImplementation(async (path) => {
+      if (path === '/api/runs') return pending.promise
+      throw Error(path)
+    })
+    const navigate = jest.fn()
+    const onChanged = jest.fn()
+    const controller = new AbortController()
+    const ui = render(
+      React.createElement(LiveProtocol, {
+        aiParseEnabled: false,
+        context: {
+          embedded: true,
+          auth: { role: 'lead', team: { id: 'team-a' }, user: { id: 'u1' } },
+          navigate,
+          onChanged,
+          signal: controller.signal,
+        },
+      }),
+    )
+    fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
+      target: { value: 'Отправить смету.' },
+    })
+    fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+    fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/runs', expect.any(Object)))
+
+    if (trigger === 'unmount') {
+      ui.unmount()
+    } else {
+      await act(async () => {
+        controller.abort()
+      })
+    }
+    await act(async () => {
+      pending.resolve(response(base))
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
+    expect(navigate).not.toHaveBeenCalled()
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(localStorage.getItem(resolveActiveRunKey({ team: { id: 'team-a' }, user: { id: 'u1' } }))).toBeNull()
+    if (trigger === 'abort') ui.unmount()
+  }
+})
+
+test('scopes activeRunKey by team and user so switching teams does not resume another team run', async () => {
+  const teamAAuth = { role: 'lead' as const, team: { id: 'team-a' }, user: { id: 'u1' } }
+  const teamBAuth = { role: 'lead' as const, team: { id: 'team-b' }, user: { id: 'u1' } }
+  fetchMock.mockImplementation(async (path) => {
+    if (path === '/api/runs') return response(base)
+    if (path === '/api/runs/run1') return response(base)
+    throw Error(path)
+  })
+
+  const uiA = render(
+    React.createElement(LiveProtocol, {
+      aiParseEnabled: false,
+      context: { embedded: true, auth: teamAAuth },
+    }),
+  )
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
+    target: { value: 'Отправить смету.' },
+  })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
+  await screen.findByRole('article', { name: 'Отправить смету' })
+  expect(localStorage.getItem(resolveActiveRunKey(teamAAuth))).toBe('run1')
+  expect(localStorage.getItem(activeRunKey)).toBeNull()
+  uiA.unmount()
+
+  fetchMock.mockClear()
+  render(
+    React.createElement(LiveProtocol, {
+      aiParseEnabled: false,
+      context: { embedded: true, auth: teamBAuth },
+    }),
+  )
+  await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
+  expect(fetchMock).not.toHaveBeenCalledWith('/api/runs/run1', expect.any(Object))
+})
+
+test('double-clicking publish fires only one POST and 403/409/500 errors preserve checkboxes and edits', async () => {
+  const readyRun: Run = {
+    ...base,
+    actions: [
+      { ...base.actions[0], assignee: 'Анна', dueDate: '2026-12-15' },
+      { ...base.actions[1], assignee: 'Олег', dueDate: '2026-12-16' },
+    ],
+  }
+
+  // 1. Double-click deduplication while publish is in-flight
+  const publishPending = deferred<ResponseStub>()
+  let publishPosts = 0
+  fetchMock.mockImplementation(async (path) => {
+    if (path === '/api/runs/run1') return response(readyRun)
+    if (path === '/api/runs/run1/publish') {
+      publishPosts++
+      return publishPending.promise
+    }
+    throw Error(path)
+  })
+  const firstUi = render(
+    React.createElement(LiveProtocol, {
+      context: { embedded: true, route: '/protocols/run1', auth: { role: 'owner' } },
+    }),
+  )
+  const cardA = within(await screen.findByRole('article', { name: 'Отправить смету' }))
+  fireEvent.click(cardA.getByRole('checkbox', { name: 'Выбрать к публикации' }))
+  const publishBtn = screen.getByRole('button', { name: 'Опубликовать выбранные' })
+  fireEvent.click(publishBtn)
+  fireEvent.click(publishBtn)
+  await waitFor(() => expect(publishPosts).toBe(1))
+  await act(async () => {
+    publishPending.resolve(
+      response({
+        run: {
+          ...readyRun,
+          revision: 2,
+          actions: [{ ...readyRun.actions[0], taskId: 'task-1' }, readyRun.actions[1]],
+        },
+        taskIds: ['task-1'],
+      }),
+    )
+    await Promise.resolve()
+  })
+  await cardA.findByText('Опубликовано')
+  expect(publishPosts).toBe(1)
+  firstUi.unmount()
+
+  // 2. 403, 409, and 500 publish errors preserve selected checkboxes and unsaved sibling edits
+  for (const status of [403, 409, 500] as const) {
+    localStorage.clear()
+    sessionStorage.clear()
+    fetchMock.mockReset()
+    let getCount = 0
+    fetchMock.mockImplementation(async (path) => {
+      if (path === '/api/runs/run1') {
+        getCount++
+        return response({ ...readyRun, revision: getCount })
+      }
+      if (path === '/api/runs/run1/publish') {
+        return response({ detail: `Ошибка ${status}` }, status)
+      }
+      throw Error(path)
+    })
+    const ui = render(
+      React.createElement(LiveProtocol, {
+        context: { embedded: true, route: '/protocols/run1', auth: { role: 'owner' } },
+      }),
+    )
+    const firstCard = within(await screen.findByRole('article', { name: 'Отправить смету' }))
+    const secondCard = within(screen.getByRole('article', { name: 'Подготовить макет' }))
+    const secondTitle = secondCard.getByLabelText<HTMLInputElement>('Формулировка')
+    fireEvent.change(secondTitle, { target: { value: `Правка для ${status}` } })
+    const checkbox = firstCard.getByRole('checkbox', { name: 'Выбрать к публикации' })
+    fireEvent.click(checkbox)
+    expect(checkbox.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
+    await screen.findByRole('alert')
+    expect(secondCard.getByLabelText<HTMLInputElement>('Формулировка').value).toBe(`Правка для ${status}`)
+    expect(firstCard.getByRole('checkbox', { name: 'Выбрать к публикации' }).getAttribute('aria-checked')).toBe('true')
+    ui.unmount()
+  }
+})
+
+test('restricted storage throwing SecurityError does not crash mount or mutations', async () => {
+  const originalLocal = Object.getOwnPropertyDescriptor(window, 'localStorage')
+  const originalSession = Object.getOwnPropertyDescriptor(window, 'sessionStorage')
+  const deny = () => {
+    throw new DOMException('Storage access denied', 'SecurityError')
+  }
+  Object.defineProperty(window, 'localStorage', { configurable: true, get: deny })
+  Object.defineProperty(window, 'sessionStorage', { configurable: true, get: deny })
+  try {
+    let runState: Run = {
+      ...base,
+      actions: [{ ...base.actions[0], assignee: 'Анна', dueDate: '2026-12-15' }],
+    }
+    fetchMock.mockImplementation(async (path) => {
+      if (path === '/api/runs') return response(runState)
+      if (path === '/api/runs/run1/publish') {
+        runState = { ...runState, revision: 2, actions: [{ ...runState.actions[0], taskId: 'task-1' }] }
+        return response({ run: runState, taskIds: ['task-1'] })
+      }
+      throw Error(path)
+    })
+    render(
+      React.createElement(LiveProtocol, {
+        aiParseEnabled: false,
+        context: { embedded: true, auth: { role: 'owner', team: { id: 't1' }, user: { id: 'u1' } } },
+      }),
+    )
+    fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
+      target: { value: 'Отправить смету.' },
+    })
+    fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+    fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
+    const card = within(await screen.findByRole('article', { name: 'Отправить смету' }))
+    fireEvent.click(card.getByRole('checkbox', { name: 'Выбрать к публикации' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Опубликовать выбранные' }))
+    await card.findByText('Опубликовано')
+  } finally {
+    if (originalLocal) Object.defineProperty(window, 'localStorage', originalLocal)
+    if (originalSession) Object.defineProperty(window, 'sessionStorage', originalSession)
+  }
+})
+
+test('ignores a host Redux store that does not contain the protocol slice', async () => {
+  fetchMock.mockResolvedValue(response({ ok: true }))
+  const foreignStore = configureStore({
+    reducer: {
+      hostOnly: (state = { ok: true }) => state,
+    },
+  })
+  render(
+    <Provider store={foreignStore}>
+      <LiveProtocol context={{ embedded: true, auth: { role: 'owner' } }} />
+    </Provider>,
+  )
+  expect(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')).toBeTruthy()
+})
+
+test('aborting context.signal while mounted clears Redux busy state and allows subsequent actions on fresh signal', async () => {
+  const pending = deferred<ResponseStub>()
+  fetchMock.mockImplementation(async (path) => {
+    if (path === '/api/runs') return pending.promise
+    throw Error(path)
+  })
+  const firstController = new AbortController()
+  const secondController = new AbortController()
+  const { rerender } = render(
+    React.createElement(LiveProtocol, {
+      aiParseEnabled: false,
+      context: { embedded: true, auth: { role: 'owner', team: { id: 't1' }, user: { id: 'u1' } }, signal: firstController.signal },
+    }),
+  )
+  fireEvent.change(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка'), {
+    target: { value: 'Отправить смету.' },
+  })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  const submit = screen.getByRole('button', { name: 'Создать черновик' })
+  fireEvent.click(submit)
+  await waitFor(() => expect(submit.getAttribute('aria-disabled')).toBe('true'))
+
+  await act(async () => {
+    firstController.abort()
+  })
+  expect(submit.getAttribute('aria-disabled')).not.toBe('true')
+
+  // Switching to a fresh signal allows submitting cleanly
+  sessionStorage.clear()
+  fetchMock.mockImplementation(async (path) => {
+    if (path === '/api/runs' || path === '/api/runs/run1') return response(base)
+    throw Error(path)
+  })
+  rerender(
+    React.createElement(LiveProtocol, {
+      aiParseEnabled: false,
+      context: { embedded: true, auth: { role: 'owner', team: { id: 't1' }, user: { id: 'u1' } }, signal: secondController.signal },
+    }),
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
+  expect(await screen.findByRole('article', { name: 'Отправить смету' })).toBeTruthy()
+})
+
+test('ensureSession aborting caller A does not abort concurrent caller B on the shared /session request', async () => {
+  sessionStorage.clear()
+  const pending = deferred<ResponseStub>()
+  fetchMock.mockImplementation(async (path) => {
+    if (path === 'https://shared-session.test/api/session') return pending.promise
+    throw Error(path)
+  })
+  const ctrlA = new AbortController()
+  const ctrlB = new AbortController()
+  const callA = ensureSession(true, 'https://shared-session.test/api', ctrlA.signal)
+  const callB = ensureSession(false, 'https://shared-session.test/api', ctrlB.signal)
+  ctrlA.abort()
+  await expect(callA).rejects.toMatchObject({ kind: 'aborted' })
+  pending.resolve(response({ ok: true, sessionToken: 'tok-shared-1' }))
+  await expect(callB).resolves.toBe('tok-shared-1')
 })
