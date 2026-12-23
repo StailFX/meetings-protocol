@@ -1,6 +1,7 @@
 export { protocolFadeIn, protocolShimmer, protocolWave } from './styles/animations.styles'
 export { AlertBanner, FlagNoticeBanner, NoticeBanner, ProgressBox } from './styles/banners.styles'
-export { ActionCard, ClarificationHint, QuoteBox, RelatedTaskBanner } from './styles/cards.styles'
+export { ActionCard, ClarificationHint, QuoteBox } from './styles/cards.styles'
+export { RelatedTaskBanner } from './styles/relatedTask.styles'
 export { FormPanel, InlineFormActions, InlineFormCard, PanelCard } from './styles/form.styles'
 export {
   HeroActions,
@@ -9,8 +10,8 @@ export {
   HeroBody,
   HeroEyebrow,
   HeroMeta,
-  HeroWave,
 } from './styles/hero.styles'
+export { HeroWave } from './styles/heroWave.styles'
 export {
   ActionBar,
   CountBadge,
@@ -31,4 +32,4 @@ export {
   StatusPill,
 } from './styles/registry.styles'
 export { SkeletonPanel } from './styles/skeleton.styles'
-export { ProtocolSkeleton } from './protocol/ProtocolSkeleton'
+export { ProtocolSkeleton } from './components/ProtocolSkeleton'

@@ -1,12 +1,6 @@
 import { ApiError, toApiError } from '@replica/ui/api'
-import {
-  createHttpClient,
-  ensureSession,
-  fetchSession,
-  hasReadySession,
-  readSessionToken,
-  resolveApiBaseUrl,
-} from './session'
+import { createHttpClient, ensureSession, fetchSession } from './session'
+import { hasReadySession, readSessionToken, resolveApiBaseUrl } from './sessionState'
 import type { ApiRequestOptions } from './types'
 
 export async function api<T>(

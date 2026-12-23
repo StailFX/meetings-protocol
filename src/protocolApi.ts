@@ -1,12 +1,12 @@
 export { ApiError } from '@replica/ui/api'
 export { api } from './client/httpClient'
 export { protocolCommands } from './client/pendingCommands'
+export { ensureSession } from './client/session'
 export {
-  ensureSession,
   isCrossOrigin,
   resolveApiBaseUrl,
   setApiBaseUrl,
-} from './client/session'
+} from './client/sessionState'
 export {
   activeRunKey,
   createRequestId,

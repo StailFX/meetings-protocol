@@ -1,8 +1,8 @@
 import { useContext, useState } from 'react'
 import { Provider, ReactReduxContext } from 'react-redux'
+import { LiveProtocolView } from './components/LiveProtocolView'
+import type { LiveProtocolProps, ProtocolContext, ProtocolMeetingItem } from './model/types'
 import { createProtocolStore } from './store'
-import { LiveProtocolView } from './protocol/LiveProtocolView'
-import type { LiveProtocolProps, ProtocolContext, ProtocolMeetingItem } from './protocol/types'
 
 export type { LiveProtocolProps, ProtocolContext, ProtocolMeetingItem }
 

@@ -9,6 +9,7 @@ import {
   type BrojsVirtualModule,
   type HostLocationLike,
 } from '@replica/ui/runtime'
+import { readBrojsVmValues } from './client/brojsVm'
 
 export { BROJS_VIRTUAL_MODULE_URL, resolveBooleanFeature }
 export type { BrojsVirtualModule }
@@ -51,14 +52,6 @@ export function resolveSafeBoardHref(configured: unknown, currentLocation?: Loca
   })
 }
 
-function safeRead<T>(fn: () => T): T | undefined {
-  try {
-    return fn()
-  } catch {
-    return undefined
-  }
-}
-
 export function getDefaultBrojsRuntime(currentLocation?: LocationLike): BrojsRuntimeConfig {
   const search =
     currentLocation?.search ?? (typeof window !== 'undefined' ? window.location.search : '')
@@ -81,31 +74,7 @@ export async function loadBrojsRuntime(options?: {
   const vm = await loadBrojsVirtualModule<BrojsVirtualModule>(BROJS_VIRTUAL_MODULE_URL, 4000, {
     system: options?.system,
   })
-
-  const protocolApi = safeRead(() => vm?.getConfigValue?.('meetings-protocol.api'))
-  const rawApi =
-    typeof protocolApi === 'string' && protocolApi.trim()
-      ? protocolApi
-      : safeRead(() => vm?.getConfigValue?.('meetings-intake.api'))
-
-  const protocolMap = safeRead(() => vm?.getFeatures?.('meetings-protocol'))
-  const intakeMap = safeRead(() => vm?.getFeatures?.('meetings-intake'))
-  const protocolAi =
-    safeRead(() => vm?.getFeatureValue?.('meetings-protocol', 'aiParse')) ?? protocolMap?.aiParse
-  const intakeAi =
-    safeRead(() => vm?.getFeatureValue?.('meetings-intake', 'aiParse')) ?? intakeMap?.aiParse
-  const rawAiParse =
-    protocolAi !== undefined
-      ? protocolAi
-      : protocolMap && typeof protocolMap === 'object'
-        ? false
-        : intakeAi !== undefined
-          ? intakeAi
-          : intakeMap && typeof intakeMap === 'object'
-            ? false
-            : undefined
-
-  const rawBoardHref = safeRead(() => vm?.getNavigationValue?.('meetings-board.main'))
+  const { rawApi, rawAiParse, rawBoardHref } = readBrojsVmValues(vm)
 
   return {
     apiBaseUrl: resolveSafeApiBaseUrl(rawApi, loc),

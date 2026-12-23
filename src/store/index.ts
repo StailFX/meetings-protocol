@@ -39,10 +39,19 @@ export type RootState = ReturnType<ProtocolStore['getState']>
 export type AppDispatch = ProtocolStore['dispatch']
 
 export {
-  apiModeToProvider,
   clearFeedback,
   initialProtocolState,
   protocolReducer,
+  setAiParseEnabled,
+  setBusy,
+  setError,
+  setNotice,
+  setProvider,
+  setRuns,
+  setSelectedRunId,
+} from './protocolSlice'
+export {
+  apiModeToProvider,
   providerToApiMode,
   selectAiParseEnabled,
   selectApiMode,
@@ -52,12 +61,6 @@ export {
   selectProvider,
   selectRuns,
   selectSelectedRunId,
-  setAiParseEnabled,
-  setBusy,
-  setError,
-  setNotice,
-  setProvider,
-  setRuns,
-  setSelectedRunId,
-} from './protocolSlice'
+} from './protocolSelectors'
 export type { ProtocolMeetingItem, ProtocolProvider, ProtocolState } from './protocolSlice'
+export type { ProtocolSliceRootState } from './protocolSelectors'

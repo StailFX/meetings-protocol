@@ -1,0 +1,83 @@
+import { Button, TextArea, TextField, type ComboboxOption } from '@replica/ui'
+import type { LiveProgressState, ProtocolContext } from '../model/types'
+import { FormPanel } from '../styled'
+import { NewProtocolFormFooter } from './NewProtocolFormFooter'
+import { StartMetadataFields } from './StartMetadataFields'
+
+type NewProtocolFormProps = {
+  context?: ProtocolContext
+  busy: boolean
+  waiting: boolean
+  liveProgress: LiveProgressState
+  isAiParseEnabled: boolean
+  effectiveMode: 'live' | 'manual'
+  meetingTitle: string
+  text: string
+  participants: string[]
+  meetingDate: string
+  zone: string
+  zones: ComboboxOption[]
+  fieldErrors: Record<string, string>
+  missing: string
+  onMeetingTitleChange: (value: string) => void
+  onTextChange: (value: string) => void
+  onMeetingDateChange: (value: string) => void
+  onZoneChange: (value: string) => void
+  onParticipantsChange: (value: string[]) => void
+  onModeChange: (mode: 'live' | 'manual') => void
+  onHydrateZones: () => void
+  onClearFieldErrors: () => void
+  onSubmit: () => void
+}
+
+export function NewProtocolForm(props: NewProtocolFormProps) {
+  const { busy, fieldErrors } = props
+
+  return (
+    <FormPanel
+      noValidate
+      className="protocol-start"
+      onChange={props.onClearFieldErrors}
+      onSubmit={(e) => {
+        e.preventDefault()
+        props.onSubmit()
+      }}
+    >
+      <div className="protocol-start-head">
+        <h2>Разбор расшифровки</h2>
+        <p className="protocol-lead">
+          Вставьте текст встречи и укажите участников. Перед публикацией вы сможете проверить поручения.
+        </p>
+      </div>
+      {props.context?.navigate && (
+        <div className="protocol-audio">
+          <Button type="button" variant="primary" disabled={busy} aria-describedby="protocol-audio-hint" onClick={() => props.context?.navigate?.('/meetings?source=audio')}>
+            Загрузить аудио
+          </Button>
+          <span id="protocol-audio-hint">Добавьте запись в разделе «Встречи», чтобы получить расшифровку.</span>
+        </div>
+      )}
+      <TextField
+        className="protocol-meeting-title" label="Название встречи (необязательно)" error={fieldErrors.meetingTitle}
+        disabled={busy} maxLength={200} value={props.meetingTitle} placeholder="Например, планёрка по запуску"
+        onValueChange={props.onMeetingTitleChange}
+      />
+      <TextArea
+        label="Расшифровка" error={fieldErrors.transcript} disabled={busy} maxLength={60000} autosize
+        minRows={5} maxRows={16} value={props.text} onValueChange={props.onTextChange}
+        placeholder="Анна: Отправлю клиенту обновлённую смету к пятнице.&#10;Олег: Подготовлю макет баннеров, срок уточним завтра."
+      />
+      <StartMetadataFields
+        busy={busy} isAiParseEnabled={props.isAiParseEnabled} effectiveMode={props.effectiveMode}
+        meetingDate={props.meetingDate} zone={props.zone} zones={props.zones} participants={props.participants}
+        fieldErrors={fieldErrors} onMeetingDateChange={props.onMeetingDateChange} onZoneChange={props.onZoneChange}
+        onParticipantsChange={props.onParticipantsChange} onModeChange={props.onModeChange}
+        onHydrateZones={props.onHydrateZones} onClearFieldErrors={props.onClearFieldErrors}
+      />
+      <NewProtocolFormFooter
+        busy={busy} waiting={props.waiting} liveProgress={props.liveProgress}
+        isAiParseEnabled={props.isAiParseEnabled} effectiveMode={props.effectiveMode} missing={props.missing}
+      />
+    </FormPanel>
+  )
+}

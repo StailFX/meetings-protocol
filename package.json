@@ -1,6 +1,6 @@
 {
   "name": "meetings-protocol",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "private": true,
   "type": "module",
   "engines": {
@@ -23,7 +23,7 @@
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
     "@reduxjs/toolkit": "^2.16.0",
-    "@replica/ui": "file:vendor/replica-ui-0.1.4.tgz",
+    "@replica/ui": "file:vendor/replica-ui-0.1.5.tgz",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-redux": "^9.3.1"

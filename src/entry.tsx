@@ -9,7 +9,8 @@ import {
   resolveSafeApiBaseUrl,
   type BrojsRuntimeConfig,
 } from './brojsRuntime'
-import { ProtocolApp, StandaloneProtocol } from './protocol/ProtocolApp'
+import { ProtocolApp } from './components/ProtocolApp'
+import { StandaloneProtocol } from './components/StandaloneProtocol'
 import { createProtocolStore, type ProtocolStore } from './store'
 import { ProtocolEmotionProvider } from './theme'
 

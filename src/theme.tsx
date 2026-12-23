@@ -3,8 +3,12 @@ import createCache, { type EmotionCache } from '@emotion/cache'
 import { CacheProvider, Global, ThemeProvider, css } from '@emotion/react'
 import { globalBaseStyles } from './styles/globalBase.styles'
 import { globalCardsStyles } from './styles/globalCards.styles'
+import { globalControlsStyles } from './styles/globalControls.styles'
 import { globalEditorStyles } from './styles/globalEditor.styles'
+import { globalFieldsStyles } from './styles/globalFields.styles'
 import { globalResponsiveStyles } from './styles/globalResponsive.styles'
+import { globalStatusStyles } from './styles/globalStatus.styles'
+import { globalStepsStyles } from './styles/globalSteps.styles'
 import { protocolColors, protocolTheme, resolveTheme, type ProtocolTheme } from './styles/themePalette'
 
 export { protocolColors, protocolTheme, resolveTheme }
@@ -26,8 +30,12 @@ function getDefaultProtocolCache(): EmotionCache {
 
 export const protocolGlobalStyles = css`
   ${globalBaseStyles}
+  ${globalControlsStyles}
   ${globalCardsStyles}
+  ${globalStepsStyles}
   ${globalEditorStyles}
+  ${globalStatusStyles}
+  ${globalFieldsStyles}
   ${globalResponsiveStyles}
 `
 
@@ -41,8 +49,11 @@ export function ProtocolEmotionProvider({
   cache?: EmotionCache
 }) {
   const hasParent = useContext(ProtocolEmotionContext)
-  const activeCache = useMemo(() => cache ?? getDefaultProtocolCache(), [cache])
-  if (hasParent && !cache) {
+  const activeCache = useMemo(
+    () => (hasParent && !cache ? null : cache ?? getDefaultProtocolCache()),
+    [cache, hasParent],
+  )
+  if (!activeCache) {
     return <>{children}</>
   }
   return (
