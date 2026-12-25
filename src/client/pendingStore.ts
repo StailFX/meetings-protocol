@@ -1,6 +1,6 @@
 import { ApiError } from '@replica/ui/api'
 import { createRequestId, safeStorageGet, safeStorageRemove, safeStorageSet } from './storage'
-import type { PendingCommand, Run } from './types'
+import type { PendingCommand } from './types'
 
 export function createPendingStore(runStorageKey: string, suffix: string) {
   // A tab holds only its unacknowledged command so a reload can replay it verbatim.
@@ -46,8 +46,11 @@ export function createPendingStore(runStorageKey: string, suffix: string) {
 
   function completeCommand<T>(command: PendingCommand, result: T): T {
     if (command.path === '/runs') {
-      const run = result as Run
-      safeStorageSet('local', runStorageKey, run.runId)
+      const runId =
+        result && typeof result === 'object' && 'runId' in result && typeof (result as { runId?: unknown }).runId === 'string'
+          ? (result as { runId: string }).runId
+          : ''
+      if (runId) safeStorageSet('local', runStorageKey, runId)
       safeStorageRemove('session', rejectedKey)
     }
     clearCommand(command)

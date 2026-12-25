@@ -1,5 +1,5 @@
 import { css } from '@emotion/react'
-import { protocolTheme } from './themePalette'
+import { protocolTheme, protocolTone } from './themePalette'
 
 export const globalBaseStyles = css`
   .replica-protocol *,
@@ -56,7 +56,7 @@ export const globalBaseStyles = css`
     font-weight: 700;
     letter-spacing: -0.03em;
     margin: 0;
-    color: #132c26;
+    color: ${protocolTone.ink.heading};
   }
   .replica-protocol h3 {
     margin: 0;
@@ -64,7 +64,7 @@ export const globalBaseStyles = css`
     font-weight: 650;
     letter-spacing: -0.02em;
     line-height: 1.32;
-    color: #132c26;
+    color: ${protocolTone.ink.heading};
     overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-demo-note {

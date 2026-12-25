@@ -29,12 +29,13 @@ type ActionProposalCardProps = {
 }
 
 export const ActionProposalCard = memo(function ActionProposalCard(props: ActionProposalCardProps) {
-  const { action, draft, people, accounts, selected, disabled, source, conflict, today, navigate } = props
+  const { action, draft, people, accounts, selected, disabled, source, conflict, today, navigate, dismiss } = props
   const related = action.relatedTask
   const openRelatedTask =
     navigate && related ? () => navigate(`/board/tasks/${encodeURIComponent(related.id)}`) : undefined
+  const publishedTaskId = action.taskId
   const openPublishedTask =
-    navigate && action.taskId ? () => navigate(`/board/tasks/${encodeURIComponent(action.taskId!)}`) : undefined
+    navigate && publishedTaskId ? () => navigate(`/board/tasks/${encodeURIComponent(publishedTaskId)}`) : undefined
   const fields = { ...action, ...draft }
   const published = Boolean(action.taskId)
   const dirty = Boolean(draft && Object.keys(draft).length)
@@ -86,8 +87,8 @@ export const ActionProposalCard = memo(function ActionProposalCard(props: Action
           <>
             <Button type="button" variant="secondary" disabled={disabled || !dirty || !fields.title.trim()} onClick={() => props.save(action)}>Сохранить правки</Button>
             <Checkbox label="Выбрать к публикации" checked={selected} onChange={() => props.select(action.id)} disabled={disabled || Boolean(missing)} />
-            {!disabled && props.dismiss && (
-              <Button type="button" variant="ghost" size="sm" onClick={() => props.dismiss!(action)}>Не поручение</Button>
+            {!disabled && dismiss && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => dismiss(action)}>Не поручение</Button>
             )}
           </>
         )}

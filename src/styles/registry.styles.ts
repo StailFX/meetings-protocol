@@ -1,6 +1,6 @@
 import { motion } from '@replica/ui'
 import styled from '@emotion/styled'
-import { ignoreTransientProps, resolveTheme } from './themePalette'
+import { ignoreTransientProps, protocolTheme, protocolTone, resolveTheme } from './themePalette'
 
 export const RegistrySection = styled.section`
   display: grid;
@@ -31,9 +31,9 @@ export const FilterPills = styled.div`
     font-weight: 600;
     padding: 6px 12px;
     border-radius: 999px;
-    border: 1px solid #d2ddd0;
-    background: #fff;
-    color: #31443c;
+    border: 1px solid ${protocolTone.border.pill};
+    background: ${protocolTheme.surface};
+    color: ${protocolTone.ink.pill};
     cursor: pointer;
     transition: background ${motion.fast} ${motion.easing},
       border-color ${motion.fast} ${motion.easing},
@@ -41,13 +41,13 @@ export const FilterPills = styled.div`
   }
 
   button[aria-pressed='true'] {
-    background: #13463c;
-    border-color: #13463c;
-    color: #f6faf6;
+    background: ${protocolTone.accent.pineMid};
+    border-color: ${protocolTone.accent.pineMid};
+    color: ${protocolTone.ink.pillActive};
   }
 
   button:focus-visible {
-    outline: 2px solid #2b7548;
+    outline: 2px solid ${protocolTone.accent.focus};
     outline-offset: 2px;
   }
 `
@@ -63,7 +63,7 @@ export const RegistryList = styled.ul`
 
 export const RegistryCard = styled.li`
   background: ${({ theme }) => resolveTheme(theme).surface};
-  border: 1px solid #dde5dc;
+  border: 1px solid ${protocolTone.border.cardSoft};
   border-radius: 16px;
   padding: 18px 20px;
   display: grid;
@@ -73,7 +73,7 @@ export const RegistryCard = styled.li`
     box-shadow ${motion.fast} ${motion.easing};
 
   &:hover {
-    border-color: #b7ccb7;
+    border-color: ${protocolTone.border.pillHover};
     box-shadow: 0 4px 14px rgba(13, 51, 44, 0.06);
   }
 
@@ -94,7 +94,7 @@ export const StatusPill = styled('span', ignoreTransientProps)<{ $tone: 'review'
   font-size: 12px;
   font-weight: 600;
   line-height: 1.4;
-  background: ${({ $tone }) => ($tone === 'published' ? '#eaf5e4' : $tone === 'review' ? '#fff4e5' : '#eff2ef')};
-  color: ${({ $tone }) => ($tone === 'published' ? '#1c5c39' : $tone === 'review' ? '#8c4a08' : '#4a5c54')};
-  border: 1px solid ${({ $tone }) => ($tone === 'published' ? '#c8e4bc' : $tone === 'review' ? '#f3d4aa' : '#dbe2db')};
+  background: ${({ $tone }) => protocolTone.status[$tone].bg};
+  color: ${({ $tone }) => protocolTone.status[$tone].ink};
+  border: 1px solid ${({ $tone }) => protocolTone.status[$tone].border};
 `

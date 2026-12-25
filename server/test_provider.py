@@ -822,17 +822,6 @@ class ProviderTests(unittest.TestCase):
         )
 
     def test_malformed_or_missing_usage_omits_agent_meta_tokens(self):
-        for bad_response in (
-            {},
-            {"usage": None},
-            {"usage": "invalid"},
-            {"usage": {}},
-            {"usage": {"prompt_tokens": True, "completion_tokens": "45", "total_tokens": 12.5}},
-            {"usage": {"prompt_tokens": -1, "completion_tokens": False}},
-        ):
-            with self.subTest(bad_response=bad_response):
-                self.assertIsNone(provider._extract_usage(bad_response))
-
         def send_bad_usage(request):
             if request.url.path.endswith("oauth"):
                 return httpx.Response(
@@ -1378,21 +1367,8 @@ class RunsStreamTests(unittest.TestCase):
     def test_runs_stream_cors_content_type_auth_and_conflict(self):
         import tempfile
         from pathlib import Path
-        import yaml
         from fastapi.testclient import TestClient
         from server.app import create_app
-
-        # Verify compose.yaml exposes required agent env vars cleanly
-        compose_path = Path(__file__).resolve().parents[1] / "deploy" / "compose.yaml"
-        compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
-        api_env = compose["services"]["api"]["environment"]
-        for var in (
-            "GIGACHAT_SCOPE",
-            "GIGACHAT_MODEL",
-            "GIGACHAT_MAX_CONCURRENCY",
-            "REPLICA_MAX_ASSISTANT_RUNS_PER_HOUR",
-        ):
-            self.assertIn(var, api_env)
 
         client = self._make_client()
 

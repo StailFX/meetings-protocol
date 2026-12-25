@@ -24,6 +24,8 @@ export function resolveTheme(theme?: Partial<ProtocolTheme>): ProtocolTheme {
   return { ...protocolTheme, ...theme }
 }
 
+export { protocolTone } from './protocolTone'
+
 export const ignoreTransientProps = {
   shouldForwardProp: (prop: string) => prop !== 'as' && !prop.startsWith('$'),
 }

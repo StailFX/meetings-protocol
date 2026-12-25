@@ -1,10 +1,10 @@
-import { createRequestId } from '@replica/ui/runtime'
+import { SESSION_TOKEN_KEY, createRequestId } from '@replica/ui/runtime'
 import type { ActiveRunScope } from './types'
 
 export { createRequestId }
 
 export const activeRunKey = 'replica.protocol.active.v1'
-export const sessionTokenKey = 'replica.session.token.v1'
+export const sessionTokenKey = SESSION_TOKEN_KEY
 
 export function resolveActiveRunKey(auth?: ActiveRunScope): string {
   if (!auth || auth.mode === 'legacy') return activeRunKey

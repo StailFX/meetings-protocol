@@ -10,7 +10,10 @@ export async function consumeRunSseStream<T>(
   onUnauthorized?: () => void,
   signal?: AbortSignal,
 ): Promise<T> {
-  const reader = res.body!.getReader()
+  if (!res.body) {
+    throw new ApiError({ kind: 'bad_response', debug: 'empty SSE stream body' })
+  }
+  const reader = res.body.getReader()
   const decode = createUtf8ChunkDecoder()
   const cancelReader = () => {
     void reader.cancel().catch(() => {})

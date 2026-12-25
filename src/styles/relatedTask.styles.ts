@@ -1,13 +1,14 @@
 import styled from '@emotion/styled'
+import { protocolTone } from './themePalette'
 
 export const RelatedTaskBanner = styled.div`
   margin: 0 0 14px;
   padding: 12px 14px;
   border-radius: 12px;
-  border: 1px solid #d9d2b0;
-  border-left: 4px solid #9a6b16;
-  background: #fcf8eb;
-  color: #3d2c0a;
+  border: 1px solid ${protocolTone.status.related.border};
+  border-left: 4px solid ${protocolTone.status.related.accent};
+  background: ${protocolTone.status.related.bg};
+  color: ${protocolTone.status.related.ink};
   font-size: 0.88rem;
   line-height: 1.45;
   display: flex;
@@ -29,7 +30,7 @@ export const RelatedTaskBanner = styled.div`
 
   .protocol-related-meta {
     margin-top: 2px;
-    color: #6b5323;
+    color: ${protocolTone.status.related.meta};
     font-size: 0.82rem;
   }
 `

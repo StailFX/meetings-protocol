@@ -1,7 +1,7 @@
 import { motion } from '@replica/ui'
 import styled from '@emotion/styled'
 import { protocolFadeIn } from './animations.styles'
-import { ignoreTransientProps, resolveTheme } from './themePalette'
+import { ignoreTransientProps, protocolTone, resolveTheme } from './themePalette'
 
 export const ProtocolSurface = styled('main', ignoreTransientProps)<{ $embedded?: boolean }>`
   background: ${({ theme, $embedded }) => ($embedded ? 'transparent' : resolveTheme(theme).bg)};
@@ -83,8 +83,8 @@ export const CountBadge = styled.span`
   white-space: nowrap;
   padding: 2px 8px;
   border-radius: 99px;
-  background: #eaf0e4;
-  color: #3f5a50;
+  background: ${protocolTone.surface.count};
+  color: ${protocolTone.ink.count};
   font-size: 0.76rem;
   font-weight: 650;
   font-variant-numeric: tabular-nums;

@@ -1,5 +1,5 @@
 import { css } from '@emotion/react'
-import { protocolTheme } from './themePalette'
+import { protocolTheme, protocolTone } from './themePalette'
 
 export const globalStepsStyles = css`
   .replica-protocol .protocol-steps {
@@ -21,8 +21,8 @@ export const globalStepsStyles = css`
     width: 30px;
     height: 30px;
     border-radius: 9px;
-    background: #eaf3df;
-    color: #16483d;
+    background: ${protocolTone.surface.step};
+    color: ${protocolTone.ink.step};
     font-size: 0.76rem;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
@@ -31,7 +31,7 @@ export const globalStepsStyles = css`
     display: block;
     font-size: 14px;
     font-weight: 640;
-    color: #142f29;
+    color: ${protocolTone.ink.strong};
     margin-bottom: 4px;
   }
   .replica-protocol .protocol-steps p {
@@ -44,7 +44,7 @@ export const globalStepsStyles = css`
     margin: 0;
     padding: 14px 16px;
     border-radius: 12px;
-    border: 1px dashed #cdd9ce;
+    border: 1px dashed ${protocolTone.border.empty};
     background: ${protocolTheme.surfaceSoft};
     color: ${protocolTheme.muted};
     font-size: 14px;

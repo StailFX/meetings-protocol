@@ -1,12 +1,17 @@
 import styled from '@emotion/styled'
-import { resolveTheme } from './themePalette'
+import { protocolTone, resolveTheme } from './themePalette'
 
 export const HeroBanner = styled.header`
   position: relative;
   overflow: hidden;
   padding: 24px 32px;
   border-radius: 18px;
-  background: linear-gradient(155deg, #0d332c 0%, #13463c 60%, #195549 100%);
+  background: linear-gradient(
+    155deg,
+    ${protocolTone.accent.heroStart} 0%,
+    ${protocolTone.accent.heroMid} 60%,
+    ${protocolTone.accent.heroEnd} 100%
+  );
   color: ${({ theme }) => resolveTheme(theme).surface};
   box-shadow: 0 4px 16px rgba(13, 51, 44, 0.08);
 
@@ -43,7 +48,7 @@ export const HeroEyebrow = styled.p`
   letter-spacing: 0.12em;
   font-size: 11px;
   font-weight: 700;
-  color: #c4e6b7;
+  color: ${protocolTone.accent.heroEyebrow};
 
   && {
     margin: 0 0 0.4rem;
@@ -51,7 +56,7 @@ export const HeroEyebrow = styled.p`
 `
 
 export const HeroMeta = styled.p`
-  color: #d7ecdf;
+  color: ${protocolTone.accent.heroMeta};
   font-size: 14px;
   line-height: 1.45;
 
@@ -61,7 +66,7 @@ export const HeroMeta = styled.p`
 `
 
 export const HeroAgentMeta = styled.p`
-  color: #b7dcc5;
+  color: ${protocolTone.accent.heroSub};
   font-size: 12.5px;
   line-height: 1.4;
 

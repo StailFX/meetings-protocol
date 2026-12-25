@@ -1,5 +1,5 @@
 import styled from '@emotion/styled'
-import { resolveTheme } from './themePalette'
+import { protocolTone, resolveTheme } from './themePalette'
 
 export const FormPanel = styled.form`
   display: grid;
@@ -14,7 +14,7 @@ export const FormPanel = styled.form`
   min-width: 0;
   background: ${({ theme }) => resolveTheme(theme).surface};
   padding: 24px;
-  border: 1px solid #d5dfd4;
+  border: 1px solid ${protocolTone.border.card};
   border-radius: 16px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 8px 24px rgba(16, 63, 54, 0.04);
 
@@ -25,7 +25,7 @@ export const FormPanel = styled.form`
 
 export const PanelCard = styled.section`
   background: ${({ theme }) => resolveTheme(theme).surface};
-  border: 1px solid #d5dfd4;
+  border: 1px solid ${protocolTone.border.card};
   border-radius: 16px;
   padding: 24px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.03), 0 6px 18px rgba(16, 63, 54, 0.035);
@@ -37,7 +37,7 @@ export const PanelCard = styled.section`
 
 export const InlineFormCard = styled.form`
   background: ${({ theme }) => resolveTheme(theme).surface};
-  border: 1px solid #c9dac9;
+  border: 1px solid ${protocolTone.border.cardInline};
   border-radius: 16px;
   padding: 18px 20px;
   display: grid;

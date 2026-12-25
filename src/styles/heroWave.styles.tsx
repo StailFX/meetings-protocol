@@ -1,5 +1,6 @@
 import styled from '@emotion/styled'
 import { protocolWave } from './animations.styles'
+import { protocolTone } from './themePalette'
 
 const waveHeights = [14, 26, 42, 24, 54, 76, 48, 32, 62, 92, 68, 38, 56, 80, 46, 28, 60, 40, 22, 34, 18]
 
@@ -13,7 +14,7 @@ const HeroWaveTrack = styled.div`
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  color: #b9df87;
+  color: ${protocolTone.accent.heroWave};
   pointer-events: none;
   z-index: 1;
 

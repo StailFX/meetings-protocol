@@ -23,11 +23,12 @@ export function useActionOperations(p: ActionOpParams) {
     p.mountedRef.current && !signal.aborted && !p.context?.signal?.aborted
 
   function dismissAction(action: Action, dismissed: boolean) {
-    if (!session.run) return
+    const run = session.run
+    if (!run) return
     void p.perform(async (signal) => {
       const saved = await api<Run>(
         `${p.runPath}/actions/${encodeURIComponent(action.id)}/dismiss`,
-        { expectedRevision: session.run!.revision, requestId: createRequestId(), dismissed },
+        { expectedRevision: run.revision, requestId: createRequestId(), dismissed },
         p.onUnauthorized,
         'POST',
         { apiBaseUrl: p.safeApiBaseUrl, signal },
@@ -51,7 +52,8 @@ export function useActionOperations(p: ActionOpParams) {
   }
 
   function addManualAction(values: NewActionFormValues, onDone: () => void) {
-    if (!session.run) return
+    const run = session.run
+    if (!run) return
     const title = values.title.trim()
     if (!title) {
       p.dispatch(setError('Введите формулировку поручения.'))
@@ -61,7 +63,7 @@ export function useActionOperations(p: ActionOpParams) {
       const saved = await api<Run>(
         `${p.runPath}/actions`,
         {
-          expectedRevision: session.run!.revision,
+          expectedRevision: run.revision,
           requestId: createRequestId(),
           title,
           assignee: values.assignee || null,

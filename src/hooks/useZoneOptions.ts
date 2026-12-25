@@ -59,10 +59,8 @@ export function useZoneOptions(params: {
   }, [canEdit, meetingDate, restoring, hasRun])
 
   const zones = useMemo(() => {
-    const options =
-      zonesReadyDate === meetingDate && zoneOptionsCache.has(meetingDate)
-        ? zoneOptionsCache.get(meetingDate)!
-        : [formatQuickZoneOption(zone, meetingDate)]
+    const cached = zonesReadyDate === meetingDate ? zoneOptionsCache.get(meetingDate) : undefined
+    const options = cached ?? [formatQuickZoneOption(zone, meetingDate)]
     return options.some((option) => option.value === zone)
       ? options
       : [formatQuickZoneOption(zone, meetingDate), ...options]

@@ -1,4 +1,5 @@
 import { css } from '@emotion/react'
+import { protocolTone } from './themePalette'
 
 export const globalEditorStyles = css`
   /* Start Form & Active Protocol Columns */
@@ -9,8 +10,8 @@ export const globalEditorStyles = css`
     gap: 12px 16px;
     padding: 16px;
     border-radius: 12px;
-    background: #edf6ef;
-    color: #295547;
+    background: ${protocolTone.surface.audio};
+    color: ${protocolTone.ink.audio};
     font-size: 14px;
   }
   .replica-protocol #protocol-audio-hint {
@@ -22,8 +23,8 @@ export const globalEditorStyles = css`
   .replica-protocol .protocol-start-actions {
     flex-wrap: wrap;
     font-size: 13px;
-    color: #466157;
-    border-top: 1px solid #dfeae2;
+    color: ${protocolTone.ink.hint};
+    border-top: 1px solid ${protocolTone.border.divider};
     padding-top: 16px;
     display: flex;
     align-items: center;

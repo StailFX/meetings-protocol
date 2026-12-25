@@ -1,5 +1,5 @@
 import { css } from '@emotion/react'
-import { protocolTheme } from './themePalette'
+import { protocolTheme, protocolTone } from './themePalette'
 
 export const globalStatusStyles = css`
   /* Status Pills & Inline Callouts */
@@ -11,48 +11,48 @@ export const globalStatusStyles = css`
     font-size: 0.77rem;
     font-weight: 650;
     line-height: 1.25;
-    background: #fff0d6;
-    color: #795214;
-    border: 1px solid #f0d7a8;
+    background: ${protocolTone.status.clarify.bg};
+    color: ${protocolTone.status.clarify.ink};
+    border: 1px solid ${protocolTone.status.clarify.border};
     overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-state[data-ready='true'],
   .replica-protocol .protocol-state[data-tone='ready'] {
-    background: #e6f4d2;
-    color: #274b23;
-    border-color: #cbe3ab;
+    background: ${protocolTone.status.ready.bg};
+    color: ${protocolTone.status.ready.ink};
+    border-color: ${protocolTone.status.ready.border};
   }
   .replica-protocol .protocol-state[data-tone='published'] {
     background: ${protocolTheme.lime};
-    color: #133b29;
-    border-color: #b7e278;
+    color: ${protocolTone.status.published.pillInk};
+    border-color: ${protocolTone.status.published.pillBorder};
   }
   .replica-protocol .protocol-state[data-tone='dirty'] {
-    background: #e0f2ef;
-    color: #114740;
-    border-color: #b5ddd6;
+    background: ${protocolTone.status.dirty.bg};
+    color: ${protocolTone.status.dirty.ink};
+    border-color: ${protocolTone.status.dirty.border};
   }
   .replica-protocol .protocol-state[data-tone='clarify'] {
-    background: #fff0d6;
-    color: #795214;
-    border-color: #f0d7a8;
+    background: ${protocolTone.status.clarify.bg};
+    color: ${protocolTone.status.clarify.ink};
+    border-color: ${protocolTone.status.clarify.border};
   }
   .replica-protocol .protocol-question {
     margin: 12px 0 0;
     padding: 12px 16px;
     border-radius: 10px;
-    background: #fcf6e8;
+    background: ${protocolTone.status.question.bg};
     border-left: 3px solid ${protocolTheme.amber};
-    color: #6b4912;
+    color: ${protocolTone.status.question.ink};
     font-size: 13px;
   }
   .replica-protocol .protocol-conflict {
     margin: 12px 0 0;
     padding: 12px 16px;
     border-radius: 10px;
-    background: #fff2ec;
+    background: ${protocolTone.status.danger.altBg};
     border-left: 3px solid ${protocolTheme.coral};
-    color: #6d2612;
+    color: ${protocolTone.status.danger.ink};
     font-size: 0.86rem;
   }
 `

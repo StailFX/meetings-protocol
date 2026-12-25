@@ -8,6 +8,19 @@ function safeRead<T>(fn: () => T): T | undefined {
   }
 }
 
+function resolveAiParseFlag(
+  protocolAi: unknown,
+  protocolMap: Record<string, unknown> | undefined,
+  intakeAi: unknown,
+  intakeMap: Record<string, unknown> | undefined,
+): unknown {
+  if (protocolAi !== undefined) return protocolAi
+  if (protocolMap && typeof protocolMap === 'object') return false
+  if (intakeAi !== undefined) return intakeAi
+  if (intakeMap && typeof intakeMap === 'object') return false
+  return undefined
+}
+
 export function readBrojsVmValues(vm?: BrojsVirtualModule) {
   const protocolApi = safeRead(() => vm?.getConfigValue?.('meetings-protocol.api'))
   const rawApi =
@@ -22,17 +35,7 @@ export function readBrojsVmValues(vm?: BrojsVirtualModule) {
   const intakeAi =
     safeRead(() => vm?.getFeatureValue?.('meetings-intake', 'aiParse')) ?? intakeMap?.aiParse
 
-  const rawAiParse =
-    protocolAi !== undefined
-      ? protocolAi
-      : protocolMap && typeof protocolMap === 'object'
-        ? false
-        : intakeAi !== undefined
-          ? intakeAi
-          : intakeMap && typeof intakeMap === 'object'
-            ? false
-            : undefined
-
+  const rawAiParse = resolveAiParseFlag(protocolAi, protocolMap, intakeAi, intakeMap)
   const rawBoardHref = safeRead(() => vm?.getNavigationValue?.('meetings-board.main'))
 
   return { rawApi, rawAiParse, rawBoardHref }

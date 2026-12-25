@@ -1,10 +1,10 @@
 import { transition } from '@replica/ui'
 import styled from '@emotion/styled'
-import { resolveTheme } from './themePalette'
+import { protocolTone, resolveTheme } from './themePalette'
 
 export const ActionCard = styled.article`
   background: ${({ theme }) => resolveTheme(theme).surface};
-  border: 1px solid #d5dfd4;
+  border: 1px solid ${protocolTone.border.card};
   border-radius: 16px;
   padding: 20px;
   box-shadow: 0 1px 2px rgba(16, 63, 54, 0.04), 0 6px 18px rgba(16, 63, 54, 0.035);
@@ -23,23 +23,23 @@ export const ActionCard = styled.article`
 
   &:focus-within,
   &:hover {
-    border-color: #8ab3a4;
+    border-color: ${protocolTone.border.cardHover};
     box-shadow: 0 2px 6px rgba(16, 63, 54, 0.06), 0 12px 26px rgba(16, 63, 54, 0.06);
   }
 
   &[data-published],
   &:has(.protocol-state[data-tone='ready']) {
-    background-image: linear-gradient(to right, #388462 4px, transparent 4px);
+    background-image: linear-gradient(to right, ${protocolTone.accent.readyStripe} 4px, transparent 4px);
   }
 
   &[data-source] {
-    border-color: #145144;
+    border-color: ${protocolTone.border.cardActive};
     box-shadow: 0 0 0 3px rgba(20, 81, 68, 0.12), 0 8px 22px rgba(16, 63, 54, 0.08);
   }
 
   &[data-published='true'] {
-    background-color: #fcfdf9;
-    border-color: #cbe0c5;
+    background-color: ${protocolTone.surface.published};
+    border-color: ${protocolTone.border.published};
   }
 
   header {
@@ -57,7 +57,7 @@ export const ActionCard = styled.article`
     gap: 12px 20px;
     margin: 16px 0 0;
     padding-top: 16px;
-    border-top: 1px solid #edf2ea;
+    border-top: 1px solid ${protocolTone.border.footer};
   }
 
   @media (max-width: 560px) {
@@ -69,8 +69,8 @@ export const QuoteBox = styled.div`
   margin-top: 8px;
   padding: 16px;
   border-radius: 12px;
-  background: #f1f5e9;
-  border: 1px solid #e0e9d4;
+  background: ${protocolTone.surface.quote};
+  border: 1px solid ${protocolTone.border.quote};
 `
 
 export const ClarificationHint = styled.p`

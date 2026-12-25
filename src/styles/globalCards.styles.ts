@@ -1,5 +1,5 @@
 import { css } from '@emotion/react'
-import { protocolTheme } from './themePalette'
+import { protocolTheme, protocolTone } from './themePalette'
 
 export const globalCardsStyles = css`
   /* Side Guide & Recent Meetings */
@@ -24,7 +24,7 @@ export const globalCardsStyles = css`
     min-height: 0;
     padding: 12px;
     border-radius: 11px;
-    border: 1px solid #e2eae0;
+    border: 1px solid ${protocolTone.border.cardSubtle};
     background: ${protocolTheme.surfaceSoft};
     color: ${protocolTheme.ink};
     text-align: left;
@@ -39,14 +39,14 @@ export const globalCardsStyles = css`
     gap: 8px;
   }
   .replica-protocol .protocol-recent-item:hover:not([aria-disabled='true']) {
-    background: #f1f6ee;
-    border-color: #b7cbbd;
+    background: ${protocolTone.surface.hover};
+    border-color: ${protocolTone.border.recentHover};
     box-shadow: 0 3px 10px rgba(16, 63, 54, 0.06);
   }
   .replica-protocol .protocol-recent-title {
     font-weight: 620;
     font-size: 14px;
-    color: #132c26;
+    color: ${protocolTone.ink.heading};
     overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-recent-meta {
@@ -60,8 +60,8 @@ export const globalCardsStyles = css`
   .replica-protocol .protocol-recent-badge {
     padding: 1px 7px;
     border-radius: 99px;
-    background: #e6f2d8;
-    color: #294c26;
+    background: ${protocolTone.status.recent.bg};
+    color: ${protocolTone.status.recent.ink};
     font-weight: 650;
     font-size: 0.74rem;
     font-variant-numeric: tabular-nums;

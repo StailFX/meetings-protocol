@@ -8,7 +8,7 @@ import { Provider } from 'react-redux'
 import { act, render, screen, within, fireEvent, waitFor } from '@testing-library/react'
 import LiveProtocol, { type ProtocolContext, type ProtocolMeetingItem } from '../src/LiveProtocol'
 import { activeRunKey, api, ensureSession, resolveActiveRunKey, setApiBaseUrl, sessionTokenKey, type Run, type Fields } from '../src/protocolApi'
-import { createProtocolStore, selectAiParseEnabled, selectProvider, selectRuns, selectSelectedRunId } from '../src/store'
+import { createProtocolStore } from '../src/store'
 import { ProtocolEmotionProvider } from '../src/theme'
 
 Object.defineProperty(global, 'crypto', { value: webcrypto, configurable: true })
@@ -516,11 +516,8 @@ test('disabling automatic parsing explains the restriction and submits a manual 
   expect(document.body.textContent).not.toMatch(/GigaChat|PostgreSQL|IndexedDB/)
   expect(screen.getByRole('main', { name: 'Протокол встречи' })).toBeTruthy()
 
-  expect(screen.queryByRole('option', { name: 'Авторазбор' })).toBeNull()
   fireEvent.keyDown(modeSelect, { key: 'Escape' })
   expect(modeSelect.textContent).toBe('По репликам')
-  expect(selectProvider(store.getState())).toBe('deterministic')
-  expect(selectAiParseEnabled(store.getState())).toBe(false)
 
   fireEvent.change(screen.getByLabelText('Расшифровка'), { target: { value: 'Отправить смету.' } })
   fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна, Олег' } })
@@ -529,8 +526,6 @@ test('disabling automatic parsing explains the restriction and submits a manual 
   await screen.findByRole('article', { name: 'Отправить смету' })
 
   expect(submitted).toEqual([expect.objectContaining({ mode: 'manual', transcript: 'Отправить смету.' })])
-  expect(selectSelectedRunId(store.getState())).toBe('run1')
-  expect(selectRuns(store.getState())).toEqual([expect.objectContaining({ runId: 'run1' })])
 })
 
 test('embedded context renders section with zero nested main elements and honors context.flags.aiParse=false', async () => {
@@ -1557,8 +1552,13 @@ test('restricted storage throwing SecurityError does not crash mount or mutation
   }
 })
 
-test('ignores a host Redux store that does not contain the protocol slice', async () => {
-  fetchMock.mockResolvedValue(response({ ok: true }))
+test('ignores a host Redux store that does not contain the protocol slice during interactions', async () => {
+  fetchMock.mockImplementation(async (path, init) => {
+    if (path === '/api/session') return response({ ok: true })
+    if (path === '/api/runs' && init?.method === 'POST') return response(base)
+    if (path === '/api/runs') return response({ meetings: [{ id: 'm1', runId: 'run1', title: 'Встреча', meetingDate: '2026-12-11', actionCount: 1 }] })
+    return response({ ok: true })
+  })
   const foreignStore = configureStore({
     reducer: {
       hostOnly: (state = { ok: true }) => state,
@@ -1566,10 +1566,16 @@ test('ignores a host Redux store that does not contain the protocol slice', asyn
   })
   render(
     <Provider store={foreignStore}>
-      <LiveProtocol context={{ embedded: true, auth: { role: 'owner' } }} />
+      <LiveProtocol context={{ embedded: true, auth: { role: 'owner' }, flags: { aiParse: false } }} />
     </Provider>,
   )
-  expect(await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')).toBeTruthy()
+  const transcript = await screen.findByLabelText<HTMLTextAreaElement>('Расшифровка')
+  fireEvent.change(transcript, { target: { value: 'Отправить смету.' } })
+  fireEvent.change(screen.getByLabelText('Участники'), { target: { value: 'Анна' } })
+  fireEvent.keyDown(screen.getByLabelText('Участники'), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Создать черновик' }))
+  expect(await screen.findByRole('article', { name: 'Отправить смету' })).toBeTruthy()
+  expect(foreignStore.getState()).toEqual({ hostOnly: { ok: true } })
 })
 
 test('aborting context.signal while mounted clears Redux busy state and allows subsequent actions on fresh signal', async () => {

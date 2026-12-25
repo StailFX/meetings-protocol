@@ -1,5 +1,5 @@
 import { css } from '@emotion/react'
-import { protocolTheme } from './themePalette'
+import { protocolTheme, protocolTone } from './themePalette'
 
 export const globalFieldsStyles = css`
   /* Form Fields, Quotes & Publish Hint */
@@ -27,12 +27,12 @@ export const globalFieldsStyles = css`
   .replica-protocol blockquote {
     margin: 0;
     padding-left: 0.95rem;
-    border-left: 3px solid #8eb086;
+    border-left: 3px solid ${protocolTone.border.quoteRule};
     font-family: ${protocolTheme.serifFamily};
     font-style: italic;
     font-size: 1.04rem;
     line-height: 1.48;
-    color: #244636;
+    color: ${protocolTone.ink.quote};
     overflow-wrap: anywhere;
   }
   .replica-protocol .protocol-source-jump {
@@ -41,6 +41,6 @@ export const globalFieldsStyles = css`
   .replica-protocol .protocol-publish-hint {
     font-size: 0.86rem;
     font-weight: 600;
-    color: #466157;
+    color: ${protocolTone.ink.hint};
   }
 `

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Provider } from 'react-redux'
 import { Button } from '@replica/ui'
+import { isBrojsHost } from '@replica/ui/runtime'
 import LiveProtocol, { type ProtocolContext } from '../LiveProtocol'
 import Screen from '../Screen'
 import { resolveBooleanFeature } from '../brojsRuntime'
@@ -9,7 +10,7 @@ import { ProtocolEmotionProvider } from '../theme'
 
 function resolveDefaultBoardUrl(envBoardUrl?: string): string | undefined {
   if (envBoardUrl) return envBoardUrl
-  if (typeof window !== 'undefined' && window.location.hostname.toLowerCase() === 'ift-1.brojs.ru') {
+  if (typeof window !== 'undefined' && isBrojsHost(window.location)) {
     return '/meetings-board'
   }
   return undefined

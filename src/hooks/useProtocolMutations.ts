@@ -51,17 +51,19 @@ export function useProtocolMutations(p: MutationParams) {
   }
 
   function save(action: Action) {
-    if (!session.run) return
+    const run = session.run
+    if (!run) return
     void perform(async (signal) => {
-      const saved = await saveDraft(session.run!.revision, action, session.drafts[action.id], signal)
+      const saved = await saveDraft(run.revision, action, session.drafts[action.id], signal)
       if (saved) p.dispatch(setNotice('Правки сохранены.'))
     })
   }
 
   function publish() {
-    if (!session.run || !session.selected.length) return
+    const initialRun = session.run
+    if (!initialRun || !session.selected.length) return
     void perform(async (signal) => {
-      let currentRun = session.run!
+      let currentRun = initialRun
       for (const id of session.selected) {
         const dirtyDraft = session.drafts[id]
         if (!dirtyDraft || !Object.keys(dirtyDraft).length) continue

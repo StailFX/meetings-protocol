@@ -1,3 +1,4 @@
+import { isBrojsHost } from '@replica/ui/runtime'
 import { activeRunKey, safeStorageGet, safeStorageRemove, safeStorageSet } from '../protocolApi'
 import type { ProtocolContext } from './types'
 
@@ -21,7 +22,7 @@ export function boardHref(context?: ProtocolContext, boardUrl?: string): string 
   }
   return (
     boardUrl ||
-    (window.location.hostname.toLowerCase() === 'ift-1.brojs.ru'
+    (isBrojsHost(window.location)
       ? '/meetings-board'
       : new URL(window.location.protocol + '//' + window.location.hostname + ':5175/').href)
   )

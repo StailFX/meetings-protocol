@@ -90,7 +90,10 @@ class AuthCase(unittest.TestCase):
         client, body = self.register(app, email="Owner@Example.com ")
         self.assertEqual(body["role"], "owner")
         self.assertEqual(body["user"]["email"], "owner@example.com")
-        self.assertEqual(body["permissions"], auth.PERMISSIONS["owner"])
+        self.assertEqual(
+            body["permissions"],
+            ["read", "protocol:write", "task:own", "task:any", "question:answer", "team:manage"],
+        )
         self.assertRegex(body["sessionToken"], r"^[0-9a-f]{64}$")
         cookie = client.cookies.get(auth.AUTH_COOKIE)
         self.assertEqual(cookie, body["sessionToken"])
@@ -1103,7 +1106,7 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 2)
 
         # Failed provider run must refund its reserved slot so usage stays 2/3
-        with patch("server.provider.analyze", side_effect=ProviderError("provider_unavailable", "down")):
+        with patch("server.provider.analyze", side_effect=ProviderError("down", "provider_unavailable")):
             failed = owner.post(
                 "/api/runs",
                 json={**base_payload, "requestId": "fail-provider", "transcript": "Анна: Ошибка модели."},
@@ -1236,6 +1239,151 @@ class AuthCase(unittest.TestCase):
         set_cookies = "\n".join(logout.headers.get_list("set-cookie"))
         self.assertIn(f"{auth.AUTH_COOKIE}=", set_cookies)
         self.assertIn(f"{auth.LEGACY_COOKIE}=", set_cookies)
+
+    def test_team_billing_endpoint_and_cross_team_mutation_isolation(self):
+        app = self.make_app()
+        owner_a, body_a = self.register(app, email="owner-a@example.com", team="Team A")
+        owner_b, _ = self.register(app, email="owner-b@example.com", team="Team B")
+
+        # Invite member & viewer into Team A
+        invite_viewer = owner_a.post(
+            "/api/team/invites", json={"email": "viewer-a@example.com", "role": "viewer"}
+        )
+        self.assertEqual(invite_viewer.status_code, 200, invite_viewer.text)
+        viewer_token = invite_viewer.json()["token"]
+        viewer_a = self.client(app)
+        self.assertEqual(
+            viewer_a.post(
+                f"/api/invites/{viewer_token}/accept",
+                json={"email": "viewer-a@example.com", "name": "Наблюдатель", "password": PASSWORD},
+            ).status_code,
+            200,
+        )
+
+        # GET /api/team/billing returns current team billing and is readable by team members
+        billing_owner = owner_a.get("/api/team/billing")
+        self.assertEqual(billing_owner.status_code, 200, billing_owner.text)
+        self.assertEqual(billing_owner.json()["plan"], "team")
+        self.assertEqual(billing_owner.json()["monthlyRunsLimit"], 30)
+        self.assertEqual(viewer_a.get("/api/team/billing").status_code, 200)
+        self.assertEqual(self.client(app).get("/api/team/billing").status_code, 401)
+
+        # Create meeting, task, and agenda in Team A
+        from server.test_imports import import_body
+
+        meeting_res = owner_a.post(
+            "/api/meetings",
+            json={**import_body(), "requestId": "m-iso-1", "title": "Планирование A"},
+        )
+        self.assertEqual(meeting_res.status_code, 200, meeting_res.text)
+        meeting_id = meeting_res.json()["id"]
+
+        task_res = owner_a.post(
+            "/api/tasks",
+            json={"requestId": "t-iso-1", "title": "Смета A", "meetingId": meeting_id},
+        )
+        self.assertEqual(task_res.status_code, 200, task_res.text)
+        task_id = task_res.json()["id"]
+
+        agenda_res = owner_a.post(
+            "/api/agendas",
+            json={
+                "requestId": "ag-iso-req-1",
+                "expectedRevision": 0,
+                "id": "ag-iso-1",
+                "title": "Повестка A",
+                "date": "2026-12-20",
+                "budgetMinutes": "30",
+                "items": [{"id": "i1", "title": "Бюджет", "lead": "Анна", "minutes": "10"}],
+            },
+        )
+        self.assertEqual(agenda_res.status_code, 200, agenda_res.text)
+        agenda_id = "ag-iso-1"
+
+        # RBAC: viewer in Team A cannot mutate meetings, tasks, questions, or agendas
+        self.assertEqual(
+            viewer_a.patch(f"/api/meetings/{meeting_id}", json={"title": "Взлом"}).status_code,
+            403,
+        )
+        self.assertEqual(viewer_a.delete(f"/api/meetings/{meeting_id}").status_code, 403)
+        self.assertEqual(
+            viewer_a.post("/api/tasks", json={"requestId": "t-v", "title": "Нет прав"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            viewer_a.post("/api/questions", json={"meetingId": meeting_id, "text": "Вопрос?"}).status_code,
+            403,
+        )
+        self.assertEqual(viewer_a.delete(f"/api/agendas/{agenda_id}").status_code, 403)
+
+        # Cross-team isolation: Team B owner cannot mutate Team A resources or members
+        self.assertEqual(
+            owner_b.patch(f"/api/meetings/{meeting_id}", json={"title": "Чужая"}).status_code,
+            404,
+        )
+        self.assertEqual(owner_b.delete(f"/api/meetings/{meeting_id}").status_code, 404)
+        self.assertEqual(
+            owner_b.post(
+                f"/api/tasks/{task_id}",
+                json={"expectedRevision": 1, "requestId": "x-team", "patch": {"status": "done"}},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(owner_b.delete(f"/api/agendas/{agenda_id}").status_code, 404)
+        self.assertEqual(
+            owner_b.delete(f"/api/team/members/{body_a['user']['id']}").status_code,
+            404,
+        )
+
+    def test_runs_stream_enforces_free_limit_and_refunds_on_provider_error(self):
+        from server.provider import ProviderError
+
+        app = self.make_app()
+        owner, body = self.register(app, email="stream-free@example.com")
+        team_id = body["team"]["id"]
+        self.assertEqual(owner.patch("/api/team/plan", json={"plan": "free"}).status_code, 200)
+
+        fake_analysis = {"actions": [], "decisions": [], "openQuestions": []}
+        base_payload = {
+            "participants": ["Анна"],
+            "mode": "live",
+            "meetingDate": "2026-12-18",
+            "timeZone": "Europe/Moscow",
+        }
+        with patch("server.provider.analyze", return_value=fake_analysis):
+            for idx in range(2):
+                resp = owner.post(
+                    "/api/runs",
+                    json={**base_payload, "requestId": f"s-seed-{idx}", "transcript": f"Анна: Событие {idx}."},
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+
+        # Failed SSE stream must refund reserved monthly slot (stays 2/3)
+        with patch("server.provider.analyze", side_effect=ProviderError("down", "provider_unavailable")):
+            failed_stream = owner.post(
+                "/api/runs/stream",
+                json={**base_payload, "requestId": "s-fail-1", "transcript": "Анна: Падение стрима."},
+            )
+            self.assertEqual(failed_stream.status_code, 200)
+            self.assertIn("event: error", failed_stream.text)
+        self.assertEqual(owner.get("/api/team/billing").json()["monthlyRunsUsed"], 2)
+
+        # 3rd run succeeds, 4th via /api/runs/stream is rejected with 402 plan_limit_exceeded
+        with patch("server.provider.analyze", return_value=fake_analysis):
+            third = owner.post(
+                "/api/runs",
+                json={**base_payload, "requestId": "s-seed-2", "transcript": "Анна: Третий разбор."},
+            )
+            self.assertEqual(third.status_code, 200, third.text)
+            fourth = owner.post(
+                "/api/runs/stream",
+                json={**base_payload, "requestId": "s-over-limit", "transcript": "Анна: Четвёртый разбор."},
+            )
+            self.assertEqual(fourth.status_code, 200, fourth.text)
+            self.assertIn("event: error", fourth.text)
+            self.assertIn('"status": 402', fourth.text)
+            self.assertIn('"code": "plan_limit_exceeded"', fourth.text)
+        self.assertEqual(app.state.auth.team_billing(team_id)["monthlyRunsUsed"], 3)
 
 
 @unittest.skipUnless(TEST_DSN, "set REPLICA_TEST_POSTGRES_DSN to run PostgreSQL tests")

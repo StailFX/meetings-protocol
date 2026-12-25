@@ -12,6 +12,19 @@ type NewProtocolFormFooterProps = {
   missing: string
 }
 
+function resolveStartHint(
+  busy: boolean,
+  liveProgress: LiveProgressState,
+  waiting: boolean,
+  effectiveMode: 'live' | 'manual',
+  missing: string,
+): string {
+  if (!busy) return missing
+  if (liveProgress) return ''
+  if (waiting) return 'Ждём черновик от сервиса…'
+  return effectiveMode === 'live' ? 'GigaChat ищет поручения…' : 'Разбираем реплики…'
+}
+
 export function NewProtocolFormFooter({
   busy,
   waiting,
@@ -21,15 +34,7 @@ export function NewProtocolFormFooter({
   missing,
 }: NewProtocolFormFooterProps) {
   const progressDisplay = describeRunProgress(liveProgress)
-  const hint = busy
-    ? liveProgress
-      ? ''
-      : waiting
-        ? 'Ждём черновик от сервиса…'
-        : effectiveMode === 'live'
-          ? 'GigaChat ищет поручения…'
-          : 'Разбираем реплики…'
-    : missing
+  const hint = resolveStartHint(busy, liveProgress, waiting, effectiveMode, missing)
 
   return (
     <>

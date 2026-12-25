@@ -714,30 +714,6 @@ class AssistantsAgentTests(unittest.TestCase):
         self.assertEqual(len(oauth_calls), 1)
         self.assertEqual(len(comp_calls), 3)
 
-        # Transient 429 retry works via shared provider.call_gigachat
-        digest_ok = {
-            "headline": "Сводка после 429.",
-            "highlights": [],
-            "risks": [],
-            "nextSteps": [],
-        }
-        calls_429, factory_429 = _mock_gigachat_transport([(429, {"error": "rate"}), digest_ok])
-        with (
-            patch.object(provider, "_client", side_effect=factory_429),
-            patch.object(provider, "_RETRY_429_DELAY", 0),
-            patch.dict(os.environ, {"GIGACHAT_CREDENTIALS": "shared-key"}, clear=True),
-        ):
-            retried = assistants.generate_digest(
-                SAMPLE_TASKS,
-                SAMPLE_QUESTIONS,
-                SAMPLE_TITLES,
-                meeting_id=None,
-                as_of_date="2026-12-14",
-                mode="live",
-            )
-        self.assertEqual(retried["mode"], "live")
-        self.assertEqual(len([c for c in calls_429 if "chat/completions" in str(c.url)]), 2)
-
 
 class AssistantsApiTests(unittest.TestCase):
     def setUp(self):

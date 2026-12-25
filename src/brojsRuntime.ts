@@ -1,5 +1,6 @@
 import {
   BROJS_VIRTUAL_MODULE_URL,
+  TRUSTED_API_ORIGIN,
   isBrojsHost,
   loadBrojsVirtualModule,
   resolveBooleanFeature,
@@ -11,13 +12,12 @@ import {
 } from '@replica/ui/runtime'
 import { readBrojsVmValues } from './client/brojsVm'
 
-export { BROJS_VIRTUAL_MODULE_URL, resolveBooleanFeature }
+export { BROJS_VIRTUAL_MODULE_URL, TRUSTED_API_ORIGIN, resolveBooleanFeature }
 export type { BrojsVirtualModule }
 export type BrojsSystemLike = BrojsSystemLoader
 export type LocationLike = HostLocationLike
 
-export const TRUSTED_API_ORIGIN = 'https://replica.readmepls.ru'
-export const DEFAULT_BROJS_API_BASE_URL = 'https://replica.readmepls.ru/api'
+export const DEFAULT_BROJS_API_BASE_URL = `${TRUSTED_API_ORIGIN}/api`
 
 export type BrojsRuntimeConfig = {
   apiBaseUrl: string
@@ -44,7 +44,7 @@ export function resolveSafeApiBaseUrl(configured: unknown, currentLocation?: Loc
 }
 
 export function resolveSafeBoardHref(configured: unknown, currentLocation?: LocationLike): string {
-  const fallback = readHostname(currentLocation) === 'ift-1.brojs.ru' ? '/meetings-board' : '/board'
+  const fallback = isBrojsHost(readHostname(currentLocation)) ? '/meetings-board' : '/board'
   return resolveSafeNavigationHref(configured, fallback, {
     allowHttps: true,
     allowRelative: true,

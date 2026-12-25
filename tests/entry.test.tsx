@@ -80,27 +80,45 @@ test('embedded mount ignores ?demo=1 and sanitizes unsafe context.apiBaseUrl', a
   act(() => handle.unmount())
 })
 
-test('standalone replacement survives a late runtime response and can be unmounted', async () => {
-  history.replaceState(null, '', '/protocols?demo=1')
-  const host = document.body.appendChild(document.createElement('div'))
-  await act(async () => {
-    mount(standalone.default, host)
-    mount(() => <button>Далее</button>, host)
-  })
-  expect(within(host).getByRole('button', { name: 'Далее' })).toBeTruthy()
-  expect(within(host).queryByRole('article')).toBeNull()
-  act(() => unmount())
-  expect(within(host).queryByRole('button', { name: 'Далее' })).toBeNull()
+test('standalone replacement survives a late async BroJS runtime response and can be unmounted', async () => {
+  let resolveVm!: (vm: unknown) => void
+  const importMock = jest.fn(() => new Promise((r) => { resolveVm = r }))
+  ;(window as Window & { System?: { import?: (url: string) => Promise<unknown> } }).System = { import: importMock }
+  try {
+    history.replaceState(null, '', '/protocols?demo=1')
+    const host = document.body.appendChild(document.createElement('div'))
+    await act(async () => {
+      mount(standalone.default, host)
+      mount(() => <button>Далее</button>, host)
+    })
+    expect(importMock).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      resolveVm({ getConfigValue: () => 'https://replica.readmepls.ru/api' })
+      await Promise.resolve()
+    })
+    expect(within(host).getByRole('button', { name: 'Далее' })).toBeTruthy()
+    expect(within(host).queryByRole('article')).toBeNull()
+    act(() => unmount())
+    expect(within(host).queryByRole('button', { name: 'Далее' })).toBeNull()
+  } finally {
+    delete (window as Window & { System?: unknown }).System
+  }
 })
 
-test('revisiting the demo remains usable after unmount', async () => {
+test('revisiting the demo after unmount resets local edits cleanly', async () => {
   history.replaceState(null, '', '/protocols?demo=1')
   const host = document.body.appendChild(document.createElement('div'))
-  for (let visit = 0; visit < 3; visit++) {
-    await act(async () => { mount(standalone.default, host) })
-    expect(within(host).getByRole('main')).toBeTruthy()
-    expect(within(host).getAllByLabelText('Формулировка').length).toBeGreaterThan(0)
-    act(() => unmount())
-    expect(within(host).queryByRole('main')).toBeNull()
-  }
+  const original = 'Отправить клиенту обновлённую смету'
+
+  await act(async () => { mount(standalone.default, host) })
+  const title = within(host).getByDisplayValue(original)
+  fireEvent.change(title, { target: { value: 'Черновик прошлой сессии' } })
+  expect(within(host).getByDisplayValue('Черновик прошлой сессии')).toBeTruthy()
+  act(() => unmount())
+  expect(within(host).queryByRole('main')).toBeNull()
+
+  await act(async () => { mount(standalone.default, host) })
+  expect(within(host).getByDisplayValue(original)).toBeTruthy()
+  expect(within(host).queryByDisplayValue('Черновик прошлой сессии')).toBeNull()
+  act(() => unmount())
 })

@@ -1,6 +1,14 @@
 import { ApiError, errorFromResponse } from '@replica/ui/api'
 import type { RunProgressEvent } from './types'
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isProgressEvent(value: unknown): value is RunProgressEvent {
+  return isPlainRecord(value) && typeof value.stage === 'string'
+}
+
 type SseParserOptions = {
   onProgress?: (event: RunProgressEvent) => void
   onUnauthorized?: () => void
@@ -23,10 +31,8 @@ export function createSseEventParser<T>({ onProgress, onUnauthorized, cancel }: 
 
     if (currentEvent === 'progress') {
       try {
-        const parsed = JSON.parse(rawData) as RunProgressEvent
-        if (parsed && typeof parsed === 'object' && typeof parsed.stage === 'string') {
-          onProgress?.(parsed)
-        }
+        const parsed: unknown = JSON.parse(rawData)
+        if (isProgressEvent(parsed)) onProgress?.(parsed)
       } catch {
         /* ignore malformed non-terminal progress frames */
       }
@@ -47,7 +53,8 @@ export function createSseEventParser<T>({ onProgress, onUnauthorized, cancel }: 
     if (currentEvent === 'error') {
       let errBody: Record<string, unknown> | undefined
       try {
-        errBody = JSON.parse(rawData) as Record<string, unknown>
+        const parsed: unknown = JSON.parse(rawData)
+        if (isPlainRecord(parsed)) errBody = parsed
       } catch {
         errBody = undefined
       }

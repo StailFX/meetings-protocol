@@ -1,6 +1,6 @@
 import styled from '@emotion/styled'
 import { protocolShimmer } from './animations.styles'
-import { ignoreTransientProps, resolveTheme } from './themePalette'
+import { ignoreTransientProps, protocolTone, resolveTheme } from './themePalette'
 
 export const SkeletonPanel = styled.div``
 
@@ -23,7 +23,7 @@ export const SkeletonCol = styled.div`
 
 export const SkeletonCard = styled.div`
   background: ${({ theme }) => resolveTheme(theme).surface};
-  border: 1px solid #dde5dc;
+  border: 1px solid ${protocolTone.border.cardSoft};
   border-radius: 16px;
   padding: 20px;
   display: grid;
@@ -54,7 +54,12 @@ export const SkeletonShimmer = styled('span', ignoreTransientProps)<{
   width: ${({ $width }) => $width ?? '100%'};
   border-radius: ${({ $radius }) => $radius ?? '8px'};
   grid-column: ${({ $wide }) => ($wide ? '1 / -1' : 'auto')};
-  background: linear-gradient(90deg, #eef2eb 25%, #e2eadc 50%, #eef2eb 75%);
+  background: linear-gradient(
+    90deg,
+    ${protocolTone.surface.shimmerBase} 25%,
+    ${protocolTone.surface.shimmerPeak} 50%,
+    ${protocolTone.surface.shimmerBase} 75%
+  );
   background-size: 200% 100%;
   animation: ${protocolShimmer} 1.5s ease-in-out infinite;
 `

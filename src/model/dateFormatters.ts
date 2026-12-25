@@ -66,6 +66,6 @@ export function formatTimeZone(tz: string): string {
   const trimmed = tz.trim()
   if (!trimmed) return ''
   if (timeZoneLabels[trimmed]) return timeZoneLabels[trimmed]
-  if (trimmed.includes('/')) return trimmed.split('/').pop()!.replace(/_/g, ' ')
+  if (trimmed.includes('/')) return trimmed.split('/').pop()?.replace(/_/g, ' ') ?? trimmed
   return trimmed
 }
